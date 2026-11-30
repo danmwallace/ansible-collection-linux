@@ -12,7 +12,7 @@ install_gui_tools: false
 
 # Docker Compose version to install
 # renovate: datasource=github-releases depName=docker/compose
-docker_compose_version: "v5.8.0"
+docker_compose_version: "v5.8.1"
 
 # Whether to deploy monitoring containers
 enable_monitoring: true
