@@ -12,7 +12,7 @@ install_gui_tools: false
 
 # Docker Compose version to install
 # renovate: datasource=github-releases depName=docker/compose
-docker_compose_version: "v5.8.0"
+docker_compose_version: "v5.8.1"
 
 # Whether to deploy monitoring containers
 enable_monitoring: true
@@ -61,7 +61,7 @@ portainer_version: '2.39.9'
 # NOTE: uptime-kuma 2.x is a major version bump from 1.x and requires a data migration.
 # Review https://github.com/louislam/uptime-kuma/wiki before upgrading existing installs.
 # renovate: datasource=docker depName=louislam/uptime-kuma
-uptime_kuma_version: '2.5.12'
+uptime_kuma_version: '2.5.13'
 # renovate: datasource=docker depName=netdata/netdata
 netdata_version: 'v2.13.0'
 # Upstream stopped publishing versioned tags at v0.6.0 and now rebuilds the
