@@ -70,4 +70,4 @@ netdata_version: 'v2.13.0'
 # picks the arm64 or arm/v7 image itself, whereas a single-platform digest
 # forces one architecture on every Pi. Update the tag and digest together.
 # renovate: datasource=docker depName=ghcr.io/tecnativa/docker-socket-proxy
-portainer_socket_proxy_version: "3.4@sha256:027f9fa5ee70be5836eeaa10ce889d7a83f34a8db16a7f412818b92997e0beab"
+portainer_socket_proxy_version: "3.4@sha256:176254e4ac5b6d95baa498748b832b7473708154724c5208fbb788efa38a5c28"
