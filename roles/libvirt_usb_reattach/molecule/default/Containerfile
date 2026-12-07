@@ -1,3 +1,3 @@
-FROM registry.fedoraproject.org/fedora:44
+FROM registry.fedoraproject.org/fedora:46
 RUN dnf -y -q install systemd systemd-udev python3 && dnf clean all
 CMD ["/sbin/init"]
