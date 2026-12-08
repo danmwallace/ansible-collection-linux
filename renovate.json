@@ -85,6 +85,20 @@
         "portainer/portainer-ce"
       ],
       "allowedVersions": "/^2\\.39\\./"
+    },
+    {
+      "description": "Fedora base images take their versions from endoflife.date instead of the registry, whose newest numeric tag is the Rawhide branch (e.g. fedora:46 == fedora:rawhide). endoflife.date lists a cycle only once it is released, so the newest GA Fedora is proposed without hand-editing a cap each release; minimumReleaseAge holds any cycle whose releaseDate is still in the future",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "registry.fedoraproject.org/fedora",
+        "quay.io/fedora/fedora",
+        "fedora"
+      ],
+      "overrideDatasource": "endoflife-date",
+      "overridePackageName": "fedora",
+      "minimumReleaseAge": "3 days"
     }
   ]
 }
