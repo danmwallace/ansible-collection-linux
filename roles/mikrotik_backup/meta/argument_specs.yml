@@ -109,3 +109,25 @@ argument_specs:
         type: str
         default: ""
         no_log: true
+      mikrotik_backup_drift_check:
+        description:
+          - After the pull, compare each pulled device's .rsc with the previous day's export and report
+            configuration drift.
+          - The export's header comments (date and RouterOS version, software id, model, serial) are
+            ignored, and commands are grouped by menu path, so a RouterOS upgrade that only reorders
+            sections is not drift. The order inside a menu (firewall rules) still counts.
+          - On a change, the unified diff goes to the journal and to <identity>-<YYYYMMDD>.rsc.diff (0600)
+            in the device directory, and mikrotik_backup_drift_kuma_push_url gets status=down. With no
+            change, or no previous export to compare with, it gets status=up. The service's exit status
+            does not change.
+        type: bool
+        default: false
+      mikrotik_backup_drift_kuma_push_url:
+        description:
+          - Uptime Kuma push URL without a query string for the drift check, separate from
+            mikrotik_backup_kuma_push_url. Pushed on every run when mikrotik_backup_drift_check is true,
+            even when a device failed (the freshness monitor reports that). Empty skips the push.
+            Supply from vault.
+        type: str
+        default: ""
+        no_log: true
