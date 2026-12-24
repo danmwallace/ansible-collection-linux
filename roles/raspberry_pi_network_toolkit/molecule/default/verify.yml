@@ -3,6 +3,8 @@
   hosts: molecule
   gather_facts: false
   vars:
+    # Read the role defaults (not include_vars) so a Renovate bump to a pin keeps verify passing.
+    raspberry_pi_network_toolkit_t_defaults: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../defaults/main.yml') | from_yaml }}"
     raspberry_pi_network_toolkit_t_compose: /opt/docker-compose/docker-compose.yml
     raspberry_pi_network_toolkit_t_hostnames:
       portainer_hostname: portainer.test.local
@@ -22,21 +24,23 @@
     - name: Assert Portainer has the read-write socket and Netdata uses the read-only proxy
       vars:
         svc: "{{ raspberry_pi_network_toolkit_t_spec.services }}"
+        d: "{{ raspberry_pi_network_toolkit_t_defaults }}"
       ansible.builtin.assert:
         that:
           - "'/var/run/docker.sock:/var/run/docker.sock' in svc.portainer.volumes"
           - "'environment' not in svc.portainer"
           - "'command' not in svc.portainer"
           - "'socket_proxy_net' not in svc.portainer.networks"
-          - svc.portainer.image == 'portainer/portainer-ce:2.39.9'
+          - svc.portainer.image == 'portainer/portainer-ce:' ~ d.portainer_version
           - svc.netdata.environment.DOCKER_HOST == 'tcp://socket-proxy:2375'
           - svc.netdata.volumes | select('search', 'docker.sock') | list | length == 0
           - "'socket_proxy_net' in svc.netdata.networks"
-          - svc.netdata.image == 'netdata/netdata:v2.13.0'
-          - svc['uptime-kuma'].image == 'louislam/uptime-kuma:2.5.12'
+          - svc.netdata.image == 'netdata/netdata:' ~ d.netdata_version
+          - svc['uptime-kuma'].image == 'louislam/uptime-kuma:' ~ d.uptime_kuma_version
           - "'POST=0' in svc['socket-proxy'].environment"
           - "'/var/run/docker.sock:/var/run/docker.sock:ro' in svc['socket-proxy'].volumes"
-          - svc['socket-proxy'].image is search('docker-socket-proxy:3\\.4@sha256:[0-9a-f]{64}$')
+          - svc['socket-proxy'].image.endswith('docker-socket-proxy:' ~ d.portainer_socket_proxy_version)
+          - svc['socket-proxy'].image is search('@sha256:[0-9a-f]{64}$')
           - raspberry_pi_network_toolkit_t_spec.networks.socket_proxy_net.internal
         fail_msg: "{{ raspberry_pi_network_toolkit_t_compose_raw.content | b64decode }}"
 
@@ -176,11 +180,13 @@
       changed_when: false
 
     - name: Assert testssl.sh moved from 3.3dev to the release tag and runs
+      vars:
+        testssl_tag: "{{ raspberry_pi_network_toolkit_t_defaults.raspberry_pi_network_toolkit_testssl_version }}"
       ansible.builtin.assert:
         that:
-          - raspberry_pi_network_toolkit_t_testssl_git.results[0].stdout == 'v3.2.5'
+          - raspberry_pi_network_toolkit_t_testssl_git.results[0].stdout == testssl_tag
           - raspberry_pi_network_toolkit_t_testssl_git.results[1].stdout == 'https://github.com/testssl/testssl.sh.git'
-          - raspberry_pi_network_toolkit_t_testssl.stdout is search('testssl\S* version \S*3\.2\.5')
+          - raspberry_pi_network_toolkit_t_testssl.stdout is search('testssl\S* version \S*' ~ (testssl_tag | regex_replace('^v', '') | regex_escape))
         fail_msg: "{{ raspberry_pi_network_toolkit_t_testssl.stdout }}"
 
     # --- proxy mode: Portainer read-only -------------------------------------

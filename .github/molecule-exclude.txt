@@ -1,0 +1,4 @@
+# Molecule scenarios the CI workflow does not run on GitHub-hosted runners,
+# as "<role>/<scenario>: <reason>". Read by .github/scripts/molecule_matrix.py,
+# which fails if a listed scenario no longer exists. Run these locally.
+mcp_gate/default: prepare copies gate/mcp-gate from a checkout of the private danmwallace/homelab-mcp repo on the controller (MCP_GATE_SRC_DIR, default ~/Code/homelab-mcp), and the runner has no credential to clone it
