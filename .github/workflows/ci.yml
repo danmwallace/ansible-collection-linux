@@ -65,6 +65,74 @@ jobs:
           path: ansible_collections/danmwallace/linux/dist/*.tar.gz
           retention-days: 7
 
+  molecule-scenarios:
+    name: molecule scenarios
+    runs-on: ubuntu-latest
+    outputs:
+      scenarios: ${{ steps.list.outputs.scenarios }}
+    steps:
+      # Full history so a PR can be diffed against its base to pick the roles it touches.
+      - name: Check out with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.15"
+      - name: List the scenarios to run
+        id: list
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 .github/scripts/molecule_matrix.py
+
+  molecule:
+    name: molecule (${{ matrix.role }}/${{ matrix.scenario }})
+    runs-on: ubuntu-latest
+    needs: molecule-scenarios
+    if: needs.molecule-scenarios.outputs.scenarios != '[]'
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.molecule-scenarios.outputs.scenarios) }}
+    env:
+      ANSIBLE_FORCE_COLOR: "1"
+      PY_COLORS: "1"
+    steps:
+      - name: Checkout into collection path
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: ansible_collections/danmwallace/linux
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.15"
+      - name: Install molecule
+        run: pip install ansible-core molecule
+      # create.yml/destroy.yml drive the instance from localhost with these
+      # modules; the collection under test and its galaxy.yml dependencies are
+      # installed by each scenario's own dependency step.
+      - name: Install collections the scenarios use on localhost
+        run: ansible-galaxy collection install containers.podman
+      # The scenarios boot systemd as PID 1 in privileged containers (cgroup
+      # mounts, nested Docker/Podman). Rootless Podman on the runner has no
+      # delegated cgroup tree and Ubuntu 24.04 restricts unprivileged user
+      # namespaces, so run every podman call rootful. The containers.podman
+      # modules and connection plugin resolve `podman` from PATH.
+      - name: Make podman run as root
+        run: |
+          mkdir -p "$RUNNER_TEMP/rootful-podman"
+          printf '#!/bin/sh\nexec sudo -n /usr/bin/podman "$@"\n' > "$RUNNER_TEMP/rootful-podman/podman"
+          chmod +x "$RUNNER_TEMP/rootful-podman/podman"
+          echo "$RUNNER_TEMP/rootful-podman" >> "$GITHUB_PATH"
+      - name: Show podman version
+        run: podman version
+      - name: Run molecule test
+        working-directory: ansible_collections/danmwallace/linux/roles/${{ matrix.role }}
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: molecule test --scenario-name "$SCENARIO"
+
   tag-check:
     name: release-tag audit
     runs-on: ubuntu-latest

@@ -7,6 +7,14 @@ and this collection adheres to [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Added
+
+- CI: a `molecule` job runs the roles' molecule scenarios on every push to `main` and every PR, one matrix entry per `roles/<role>/molecule/<scenario>` with `fail-fast` off. A PR runs only the scenarios of roles it touches (and of roles that call a touched role by FQCN); changes to `galaxy.yml`, `plugins/`, `.config/molecule/`, the workflow or `.github/scripts/molecule_matrix.py` run them all. Podman runs rootful on the runner, since the scenarios boot systemd in (some privileged) containers. Until now molecule only ran locally.
+
+### Fixed
+
+- Molecule: `raspberry_pi_network_toolkit` verify no longer asserts literal Portainer, Netdata, Uptime Kuma, socket-proxy and testssl.sh versions; it reads them from the role's `defaults/main.yml`, so a Renovate bump keeps verify passing. The Netdata (`v2.13.0`) and Uptime Kuma (`2.5.12`) literals were already stale against the defaults on `main`.
+
 ## [2.1.0] - 2026-12-24
 
 ### Added
