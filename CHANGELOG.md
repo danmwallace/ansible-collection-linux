@@ -7,6 +7,14 @@ and this collection adheres to [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Fixed
+
+- `mikrotik_backup`: the README's device bootstrap created the `backup` group
+  with `ssh,ftp,read`, which RouterOS refuses `.backup` downloads to, so every
+  pull failed with `Permission denied`. It now adds `sensitive`, uses
+  `/user ssh-keys add key=` and a generated random password, and a new note
+  explains what `sensitive` exposes. Documentation only; the role is unchanged.
+
 ## [2.0.1] - 2026-11-26
 
 ### Fixed
