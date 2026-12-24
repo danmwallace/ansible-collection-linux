@@ -130,18 +130,22 @@ jobs:
           echo "$RUNNER_TEMP/rootful-podman" >> "$GITHUB_PATH"
       - name: Show podman version
         run: podman version
+      # --destroy=never keeps a failed instance around for the step below; the
+      # runner is thrown away after the job, so nothing leaks.
       - name: Run molecule test
         working-directory: ansible_collections/danmwallace/linux/roles/${{ matrix.role }}
         env:
           SCENARIO: ${{ matrix.scenario }}
-        run: molecule test --scenario-name "$SCENARIO"
-      # Molecule destroys the instance on failure, so leave the host's view:
-      # which containers died, with what exit code, and any AppArmor denials.
-      - name: Show container exits and AppArmor denials
+        run: molecule test --scenario-name "$SCENARIO" --destroy=never
+      - name: Show the instances' state and logs on failure
         if: failure()
         run: |
-          podman events --stream=false --since 1h --filter event=died \
-            --format '{{.Time}} {{.Name}} exit={{.ContainerExitCode}}' || true
+          podman ps --all
+          for c in $(podman ps --all --format '{{.Names}}'); do
+            echo "::group::podman logs $c"
+            podman logs --tail 100 "$c" 2>&1 || true
+            echo "::endgroup::"
+          done
           sudo dmesg | grep -i 'apparmor="DENIED"' | tail -n 50 || true
 
   tag-check:
