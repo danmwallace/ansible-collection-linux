@@ -128,6 +128,16 @@ jobs:
           printf '#!/bin/sh\nexec sudo -n /usr/bin/podman "$@"\n' > "$RUNNER_TEMP/rootful-podman/podman"
           chmod +x "$RUNNER_TEMP/rootful-podman/podman"
           echo "$RUNNER_TEMP/rootful-podman" >> "$GITHUB_PATH"
+      # Ubuntu confines containers with AppArmor's containers-default profile,
+      # whose quiet `deny mount` rules make systemd exit 255 at boot in an
+      # unprivileged container given CAP_SYS_ADMIN (restic_backup in
+      # danmwallace.linux). The scenarios are written on Fedora hosts, which use
+      # SELinux and no AppArmor, so run them unconfined here as there.
+      - name: Run containers without AppArmor confinement
+        run: |
+          sudo mkdir -p /etc/containers/containers.conf.d
+          printf '[containers]\napparmor_profile = "unconfined"\n' \
+            | sudo tee /etc/containers/containers.conf.d/50-molecule-ci.conf
       - name: Show podman version
         run: podman version
       # --destroy=never keeps a failed instance around for the step below; the
@@ -144,18 +154,6 @@ jobs:
           for c in $(podman ps --all --format '{{.Names}}'); do
             echo "::group::podman logs $c"
             podman logs --tail 100 "$c" 2>&1 || true
-            echo "::endgroup::"
-          done
-          sudo dmesg | grep -i 'apparmor="DENIED"' | tail -n 50 || true
-      - name: TEMP debug restic systemd boot
-        if: failure() && matrix.role == 'restic_backup'
-        run: |
-          img=localhost/restic-backup-molecule
-          for opts in "--cap-add SYS_ADMIN" "--cap-add SYS_ADMIN --security-opt apparmor=unconfined" "--cap-add SYS_ADMIN --security-opt seccomp=unconfined" "--cap-add SYS_ADMIN --security-opt unmask=ALL" "--privileged" ""; do
-            echo "::group::opts=[$opts]"
-            timeout 25 podman run --rm --name dbg --systemd=always $opts -e SYSTEMD_LOG_LEVEL=debug -e SYSTEMD_LOG_TARGET=console $img /sbin/init 2>&1 | tail -n 40
-            echo "exit=${PIPESTATUS[0]}"
-            podman rm -f dbg >/dev/null 2>&1 || true
             echo "::endgroup::"
           done
 
