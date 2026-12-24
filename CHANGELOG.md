@@ -10,10 +10,32 @@ and this collection adheres to [Semantic Versioning](https://semver.org/spec/v2.
 ### Added
 
 - CI: a `molecule` job runs the roles' molecule scenarios on every push to `main` and every PR, one matrix entry per `roles/<role>/molecule/<scenario>` with `fail-fast` off. A PR runs only the scenarios of roles it touches (and of roles that call a touched role by FQCN); changes to `galaxy.yml`, `plugins/`, `.config/molecule/`, the workflow or `.github/scripts/molecule_matrix.py` run them all. Podman runs rootful and without AppArmor confinement on the runner (the Fedora dev hosts have none either), since the scenarios boot systemd in (some privileged) containers. Until now molecule only ran locally.
+- `mikrotik_backup`: an opt-in config drift check,
+  `mikrotik_backup_drift_check` (default `false`) with its own Uptime Kuma
+  push, `mikrotik_backup_drift_kuma_push_url`. After the pull, each
+  device's `.rsc` is compared with the previous day's, ignoring the export's
+  header comments (the date and RouterOS version line changes every night)
+  and section order (a RouterOS upgrade reorders the whole export), while
+  keeping the order inside a menu such as `/ip firewall filter`. A change
+  pushes `status=down` naming the devices, changed line counts and menus,
+  and writes the unified diff to the journal and to
+  `<identity>-<YYYYMMDD>.rsc.diff` (`0600`). No change, or no previous
+  export to compare with, pushes `status=up`, so a deliberate change gives
+  one down alert that clears the next night. The pull's exit status and the
+  freshness push are unchanged. `*.rsc.diff` files are pruned with the
+  backups.
 
 ### Fixed
 
 - Molecule: `raspberry_pi_network_toolkit` verify no longer asserts literal Portainer, Netdata, Uptime Kuma, socket-proxy and testssl.sh versions; it reads them from the role's `defaults/main.yml`, so a Renovate bump keeps verify passing. The Netdata (`v2.13.0`) and Uptime Kuma (`2.5.12`) literals were already stale against the defaults on `main`.
+
+### Tests
+
+- `mikrotik_backup`: the molecule scenario covers the drift check with no
+  previous export, an unchanged configuration exported with another header
+  and section order, a changed one (firewall rule order and a removed
+  line), and a failed pull, which still sends the drift push but not the
+  freshness one.
 
 ## [2.1.0] - 2026-12-24
 

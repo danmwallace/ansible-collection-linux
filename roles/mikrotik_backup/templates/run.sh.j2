@@ -11,6 +11,7 @@ retention_minutes=$(( {{ mikrotik_backup_retention_days | int }} * 1440 ))
 allow_previous_day={{ mikrotik_backup_allow_previous_day | bool | ternary('1', '0') }}
 pubkey={{ (mikrotik_backup_ssh_key_path ~ '.pub') | quote }}
 device_tz={{ mikrotik_backup_device_timezone | quote }}
+drift_check={{ mikrotik_backup_drift_check | bool | ternary('1', '0') }}
 
 log() { printf 'mikrotik-backup: %s\n' "$*"; }
 err() { printf 'mikrotik-backup: ERROR: %s\n' "$*" >&2; }
@@ -20,6 +21,9 @@ err() { printf 'mikrotik-backup: ERROR: %s\n' "$*" >&2; }
 today=$(TZ="$device_tz" date +%Y%m%d)
 yesterday=$(TZ="$device_tz" date -d yesterday +%Y%m%d)
 failed=()
+devices=()
+declare -A pulled_identity=() pulled_stamp=()
+fetched_stamp=""
 
 # fetch_pair <name> <remote_dir> <identity> <stamp>
 # Downloads <identity>-<stamp>.backup and .rsc into partial files, then renames
@@ -63,6 +67,7 @@ fetch_pair() {
         mv -f "$local_dir/.$file.partial" "$local_dir/$file" || return 2
     done
     log "$name: fetched $identity-$stamp.backup and $identity-$stamp.rsc"
+    fetched_stamp=$stamp
     return 0
 }
 
@@ -81,17 +86,151 @@ pull_device() {
     fi
     [ "$rc" -eq 0 ] || return 1
 
+    pulled_identity[$name]=$identity
+    pulled_stamp[$name]=$fetched_stamp
+
     # Prune only after a good pull, so a device that stays down keeps its last copies.
-    find "$backup_dir/$name" -maxdepth 1 -type f \( -name '*.backup' -o -name '*.rsc' \) \
+    find "$backup_dir/$name" -maxdepth 1 -type f \( -name '*.backup' -o -name '*.rsc' -o -name '*.rsc.diff' \) \
         -mmin +"$retention_minutes" -print -delete | sed "s|^|mikrotik-backup: $name: pruned |"
 }
 
+{# Raw: bash ${#var} would otherwise open a Jinja comment. #}
+{% raw %}
+# normalize_rsc <file>
+# Prints an /export in a form that only changes when the configuration does:
+# - drops the comment block before the first command. Its first line,
+#   "# <date> <time> by RouterOS <version>", changes every night; the rest
+#   (software id, model, serial number) describes the hardware, not the config.
+# - groups commands by menu path ("/ip firewall filter") with a stable sort.
+#   RouterOS upgrades reorder whole sections of the export, but the order of
+#   entries inside a menu (firewall rules) is kept, because it matters.
+# Each line is prefixed with its menu path and a tab; drift_check_device uses it
+# to name what changed and strips it for display. Works for terse and default
+# exports: continuation lines (after a trailing backslash) and bare "add" or
+# "set" lines inherit the menu of the line that introduced them.
+normalize_rsc() {
+    awk '
+        { sub(/\r$/, "") }
+        header && /^#/ { next }
+        { header = 0 }
+        cont { print menu "\t" $0; cont = /\\$/; next }
+        /^\// {
+            n = split($0, word, " ")
+            menu = word[1]
+            for (i = 2; i <= n; i++) {
+                if (word[i] ~ /^(add|set|remove|unset|move|enable|disable|comment)$/ || word[i] !~ /^[a-z0-9-]+$/) break
+                menu = menu " " word[i]
+            }
+        }
+        { print menu "\t" $0; cont = /\\$/ }
+    ' header=1 menu=/ "$1" | LC_ALL=C sort -s -t "$(printf '\t')" -k1,1
+}
+
+# drift_check_device <name> <identity> <stamp>
+# Compares <identity>-<stamp>.rsc with the previous day's export. Appends a
+# line to drift_changes (configuration changed) or drift_notes (no baseline),
+# writes the unified diff to <identity>-<stamp>.rsc.diff and the journal.
+# Returns non-zero only when the comparison itself could not run.
+drift_changes=()
+drift_notes=()
+drift_check_device() {
+    local name=$1 identity=$2 stamp=$3
+    local dir="$backup_dir/$name" prev_stamp cur prev diff_file tmp lines menus
+
+    prev_stamp=$(TZ="$device_tz" date -d "$stamp -1 day" +%Y%m%d) || return 1
+    cur="$dir/$identity-$stamp.rsc"
+    prev="$dir/$identity-$prev_stamp.rsc"
+    diff_file="$cur.diff"
+    if [ ! -s "$prev" ]; then
+        log "$name: drift: no export from $prev_stamp to compare with; not checked"
+        drift_notes+=("$name: no export from $prev_stamp to compare")
+        rm -f "$diff_file"
+        return 0
+    fi
+
+    tmp=$(mktemp -d) || return 1
+    if ! normalize_rsc "$prev" > "$tmp/prev" || ! normalize_rsc "$cur" > "$tmp/cur"; then
+        rm -rf "$tmp"
+        return 1
+    fi
+    # diff exits 1 when the files differ and 2 on trouble.
+    diff -u --label "$identity-$prev_stamp.rsc" --label "$identity-$stamp.rsc" "$tmp/prev" "$tmp/cur" > "$tmp/diff"
+    case $? in
+        0)
+            log "$name: drift: no configuration change since $prev_stamp"
+            rm -rf "$tmp" "$diff_file"
+            return 0
+            ;;
+        1) ;;
+        *) rm -rf "$tmp"; return 1 ;;
+    esac
+
+    # Changed lines are the +/- lines after the two file headers. Their menu
+    # path is the tag up to the tab.
+    lines=$(tail -n +3 "$tmp/diff" | grep -c '^[-+]')
+    menus=$(tail -n +3 "$tmp/diff" | grep '^[-+]' | cut -c2- | cut -f1 | LC_ALL=C sort -u | paste -sd, - | sed 's/,/, /g')
+    sed 's/^\([-+ ]\)[^\t]*\t/\1/' "$tmp/diff" > "$diff_file" || { rm -rf "$tmp"; return 1; }
+    rm -rf "$tmp"
+    log "$name: drift: $lines changed line(s) since $prev_stamp in $menus; diff in $diff_file"
+    head -n 200 "$diff_file" | sed "s|^|mikrotik-backup: $name: drift: |"
+    if [ "$(wc -l < "$diff_file")" -gt 200 ]; then
+        log "$name: drift: diff truncated in the journal; the full diff is in $diff_file"
+    fi
+    drift_changes+=("$name: $lines line(s) in $menus")
+    return 0
+}
+
+# report_drift: one push to the drift monitor, separate from the freshness push.
+# Down while any device's configuration changed since the previous night; the
+# next unchanged night pushes up again, so a deliberate change alerts once.
+report_drift() {
+    local name msg status=up
+
+    for name in "${devices[@]}"; do
+        if [ -z "${pulled_stamp[$name]:-}" ]; then
+            drift_notes+=("$name: not checked, pull failed")
+        elif ! drift_check_device "$name" "${pulled_identity[$name]}" "${pulled_stamp[$name]}"; then
+            err "$name: drift: comparison failed"
+            drift_changes+=("$name: drift comparison failed")
+        fi
+    done
+
+    if [ "${#drift_changes[@]}" -gt 0 ]; then
+        status=down
+        msg="config changed: $(printf '%s; ' "${drift_changes[@]}")"
+    else
+        msg="no config change; "
+    fi
+    if [ "${#drift_notes[@]}" -gt 0 ]; then
+        msg="$msg$(printf '%s; ' "${drift_notes[@]}")"
+    fi
+    msg=${msg%; }
+    # Kuma stores the message with every heartbeat; the journal has the detail.
+    if [ "${#msg}" -gt 250 ]; then
+        msg="${msg:0:230} ... (see journal)"
+    fi
+    log "drift: $status: $msg"
+
+    if [ -n "${MIKROTIK_BACKUP_DRIFT_KUMA_PUSH_URL:-}" ]; then
+        log "reporting drift ($status) to uptime kuma"
+        curl -fsS -m 30 -o /dev/null -G --data-urlencode "status=$status" \
+            --data-urlencode "msg=$msg" "$MIKROTIK_BACKUP_DRIFT_KUMA_PUSH_URL" \
+            || err "drift push to uptime kuma failed"
+    fi
+}
+{% endraw %}
+
 {% for device in mikrotik_backup_devices %}
 log "pulling {{ device.name }}"
+devices+=({{ device.name | quote }})
 if ! pull_device {{ device.name | quote }} {{ device.remote_dir | default(mikrotik_backup_default_remote_dir) | quote }} {{ device.identity | quote }}; then
     failed+=({{ device.name | quote }})
 fi
 {% endfor %}
+
+if [ "$drift_check" = 1 ]; then
+    report_drift
+fi
 
 if [ -n "${failed[*]:-}" ]; then
     err "failed devices: ${failed[*]}; not reporting to uptime kuma"

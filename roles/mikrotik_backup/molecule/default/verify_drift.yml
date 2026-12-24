@@ -1,0 +1,345 @@
+---
+# mikrotik_backup_drift_check: each pulled .rsc is compared with the previous
+# day's local copy and the result goes to its own Kuma push. Imported at the
+# end of verify.yml. Cases: no previous export, unchanged (header and section
+# order differ), changed (firewall order and a removed line), and a failed pull.
+- name: Verify the config drift check
+  hosts: molecule
+  gather_facts: true
+  vars:
+    backup_dir: /var/lib/mikrotik-backup
+    remote_dir: /srv/routeros/disk1/backups
+    drift_url: https://kuma.invalid/api/push/drift
+    # The script reads the push URLs from the service's EnvironmentFile.
+    run_with_env: set -a && . /etc/mikrotik-backup/mikrotik-backup.env && set +a && /usr/local/libexec/mikrotik-backup/run
+    # gw's export as the device writes it today. A terse export, plus a
+    # multi-line script source as RouterOS writes it.
+    gw_today: |
+      # 2026-12-24 00:30:00 by RouterOS 7.25.3
+      # software id = AAAA-BBBB
+      #
+      # model = RB5009UG+S+
+      # serial number = TODAY0001
+      /interface bridge add name=bridge1 vlan-filtering=yes
+      /ip firewall filter add action=accept chain=input comment="allow mgmt" src-address=10.10.99.0/24
+      /ip firewall filter add action=drop chain=input comment="drop the rest"
+      /system script add name=backup-usb source=":local disk \"disk1\"\
+          \n:log info \"backup-usb: ok\"\
+          \n"
+      /system identity set name=home-01
+    # The same configuration exported the night before by an older RouterOS:
+    # another header and the sections in another order. Not drift.
+    gw_yesterday_same: |
+      # 2026-12-23 00:30:00 by RouterOS 7.24.2
+      # software id = AAAA-BBBB
+      #
+      # model = RB5009UG+S+
+      # serial number = TODAY0001
+      /system identity set name=home-01
+      /ip firewall filter add action=accept chain=input comment="allow mgmt" src-address=10.10.99.0/24
+      /ip firewall filter add action=drop chain=input comment="drop the rest"
+      /system script add name=backup-usb source=":local disk \"disk1\"\
+          \n:log info \"backup-usb: ok\"\
+          \n"
+      /interface bridge add name=bridge1 vlan-filtering=yes
+    # The night before, the firewall rules were the other way round and telnet
+    # was set explicitly: 3 changed lines in two menus.
+    gw_yesterday_changed: |
+      # 2026-12-23 00:30:00 by RouterOS 7.25.3
+      # software id = AAAA-BBBB
+      #
+      # model = RB5009UG+S+
+      # serial number = TODAY0001
+      /interface bridge add name=bridge1 vlan-filtering=yes
+      /ip firewall filter add action=drop chain=input comment="drop the rest"
+      /ip firewall filter add action=accept chain=input comment="allow mgmt" src-address=10.10.99.0/24
+      /ip service set telnet disabled=yes
+      /system script add name=backup-usb source=":local disk \"disk1\"\
+          \n:log info \"backup-usb: ok\"\
+          \n"
+      /system identity set name=home-01
+    sw_today: |
+      # 2026-12-24 00:30:01 by RouterOS 7.25.3
+      # software id = CCCC-DDDD
+      #
+      # model = CRS310-8G+2S+
+      # serial number = TODAY0002
+      /interface bridge
+      add name=bridge vlan-filtering=yes
+      /system identity
+      set name=home-sw01
+    sw_yesterday: |
+      # 2026-12-23 00:30:01 by RouterOS 7.25.3
+      # software id = CCCC-DDDD
+      #
+      # model = CRS310-8G+2S+
+      # serial number = TODAY0002
+      /interface bridge
+      add name=bridge vlan-filtering=yes
+      /system identity
+      set name=home-sw01
+  pre_tasks:
+    - name: Read the test device host key
+      ansible.builtin.slurp:
+        src: /tmp/molecule-device-host-key
+      register: mikrotik_backup_t_host_key
+  tasks:
+    - name: Read today's and yesterday's dates in the device timezone
+      ansible.builtin.shell:
+        cmd: date +%Y%m%d && date -d yesterday +%Y%m%d
+        executable: /bin/bash
+      environment:
+        TZ: Etc/GMT-14
+      register: mikrotik_backup_t_dates
+      changed_when: false
+
+    - name: Set the date facts
+      ansible.builtin.set_fact:
+        mikrotik_backup_t_d: "{{ mikrotik_backup_t_dates.stdout_lines[0] }}"
+        mikrotik_backup_t_y: "{{ mikrotik_backup_t_dates.stdout_lines[1] }}"
+
+    # Records each call as one JSON object per line: the URL (last argument)
+    # and the --data-urlencode fields, so a message with spaces and
+    # semicolons reads back exactly as curl would have encoded it.
+    - name: Install a fake curl that records each push
+      ansible.builtin.copy:
+        dest: /usr/local/bin/curl
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import json, sys
+          argv = sys.argv[1:]
+          push = {"url": argv[-1], "as_query": "-G" in argv}
+          push.update(v.split("=", 1) for k, v in zip(argv, argv[1:]) if k == "--data-urlencode")
+          with open("/tmp/kuma-pushes", "a") as f:
+              f.write(json.dumps(push) + "\n")
+
+    - name: Write today's exports on the devices
+      ansible.builtin.copy:
+        dest: "{{ remote_dir }}/{{ item.file }}"
+        content: "{{ item.content }}"
+        owner: backup
+        group: backup
+        mode: "0644"
+      loop:
+        - {file: "home-01-{{ mikrotik_backup_t_d }}.rsc", content: "{{ gw_today }}"}
+        - {file: "home-01-{{ mikrotik_backup_t_d }}.backup", content: "fake backup\n"}
+        - {file: "home-sw01-{{ mikrotik_backup_t_d }}.rsc", content: "{{ sw_today }}"}
+        - {file: "home-sw01-{{ mikrotik_backup_t_d }}.backup", content: "fake backup\n"}
+      loop_control:
+        label: "{{ item.file }}"
+
+    - name: Ensure no local export from yesterday exists yet
+      ansible.builtin.file:
+        path: "{{ backup_dir }}/{{ item }}-{{ mikrotik_backup_t_y }}.rsc"
+        state: absent
+      loop:
+        - gw/home-01
+        - sw/home-sw01
+
+    - name: Apply the role with the drift check on
+      ansible.builtin.include_role:
+        name: danmwallace.linux.mikrotik_backup
+      vars:
+        mikrotik_backup_devices:
+          - name: gw
+            host: 127.0.0.1
+            host_key: "{{ mikrotik_backup_t_host_key.content | b64decode | trim }}"
+            identity: home-01
+          - name: sw
+            host: localhost
+            host_key: "{{ mikrotik_backup_t_host_key.content | b64decode | trim }}"
+            identity: home-sw01
+        mikrotik_backup_kuma_push_url: https://kuma.invalid/api/push/molecule
+        mikrotik_backup_device_timezone: Etc/GMT-14
+        mikrotik_backup_drift_check: true
+        mikrotik_backup_drift_kuma_push_url: "{{ drift_url }}"
+
+    - name: Read the rendered environment file
+      ansible.builtin.slurp:
+        src: /etc/mikrotik-backup/mikrotik-backup.env
+      register: mikrotik_backup_t_env
+
+    - name: Assert the drift URL has its own variable
+      ansible.builtin.assert:
+        that:
+          - "('MIKROTIK_BACKUP_DRIFT_KUMA_PUSH_URL=' ~ drift_url) in (mikrotik_backup_t_env.content | b64decode).splitlines()"
+
+    # --- no previous export: first night or a gap ---
+    - name: Run the pull with no previous export to compare
+      ansible.builtin.shell:
+        cmd: rm -f /tmp/kuma-pushes && {{ run_with_env }}
+        executable: /bin/bash
+      environment:
+        TZ: Etc/GMT+12
+      register: mikrotik_backup_t_first
+      changed_when: true
+
+    - name: Read the pushes of the first run
+      ansible.builtin.command: cat /tmp/kuma-pushes
+      register: mikrotik_backup_t_first_pushes
+      changed_when: false
+
+    - name: Assert a missing previous export pushes up with a note, and freshness still pushes
+      ansible.builtin.assert:
+        that:
+          - _drift | length == 1
+          - _drift[0].status == 'up'
+          - _drift[0].as_query
+          - _drift[0].msg == _expected
+          - _fresh | length == 1
+          - _fresh[0].url == 'https://kuma.invalid/api/push/molecule?status=up&msg=OK'
+        fail_msg: "{{ mikrotik_backup_t_first_pushes.stdout_lines }} / {{ mikrotik_backup_t_first.stdout_lines }}"
+      vars:
+        _calls: "{{ mikrotik_backup_t_first_pushes.stdout_lines | map('from_json') | list }}"
+        _drift: "{{ _calls | selectattr('url', 'eq', drift_url) | list }}"
+        _fresh: "{{ _calls | rejectattr('url', 'eq', drift_url) | list }}"
+        _expected: >-
+          no config change;
+          gw: no export from {{ mikrotik_backup_t_y }} to compare;
+          sw: no export from {{ mikrotik_backup_t_y }} to compare
+
+    # --- unchanged: another header and section order, same configuration ---
+    - name: Plant yesterday's exports with the same configuration
+      ansible.builtin.copy:
+        dest: "{{ backup_dir }}/{{ item.file }}"
+        content: "{{ item.content }}"
+        mode: "0600"
+      loop:
+        - {file: "gw/home-01-{{ mikrotik_backup_t_y }}.rsc", content: "{{ gw_yesterday_same }}"}
+        - {file: "sw/home-sw01-{{ mikrotik_backup_t_y }}.rsc", content: "{{ sw_yesterday }}"}
+      loop_control:
+        label: "{{ item.file }}"
+
+    - name: Run the pull with unchanged configurations
+      ansible.builtin.shell:
+        cmd: rm -f /tmp/kuma-pushes && {{ run_with_env }}
+        executable: /bin/bash
+      environment:
+        TZ: Etc/GMT+12
+      register: mikrotik_backup_t_same
+      changed_when: true
+
+    - name: Read the pushes of the unchanged run
+      ansible.builtin.command: cat /tmp/kuma-pushes
+      register: mikrotik_backup_t_same_pushes
+      changed_when: false
+
+    - name: Find diff files after the unchanged run
+      ansible.builtin.find:
+        paths: ["{{ backup_dir }}/gw", "{{ backup_dir }}/sw"]
+        patterns: "*.rsc.diff"
+      register: mikrotik_backup_t_same_diffs
+
+    - name: Assert an unchanged configuration pushes up and writes no diff
+      ansible.builtin.assert:
+        that:
+          - _drift | length == 1
+          - _drift[0].status == 'up'
+          - _drift[0].msg == 'no config change'
+          - "'mikrotik-backup: gw: drift: no configuration change since ' ~ mikrotik_backup_t_y in mikrotik_backup_t_same.stdout_lines"
+          - "'mikrotik-backup: sw: drift: no configuration change since ' ~ mikrotik_backup_t_y in mikrotik_backup_t_same.stdout_lines"
+          - mikrotik_backup_t_same_diffs.matched == 0
+        fail_msg: "{{ mikrotik_backup_t_same_pushes.stdout_lines }} / {{ mikrotik_backup_t_same.stdout_lines }}"
+      vars:
+        _drift: "{{ mikrotik_backup_t_same_pushes.stdout_lines | map('from_json') | selectattr('url', 'eq', drift_url) | list }}"
+
+    # --- changed: firewall order and a removed line on gw, sw unchanged ---
+    - name: Plant a different export from yesterday for gw
+      ansible.builtin.copy:
+        dest: "{{ backup_dir }}/gw/home-01-{{ mikrotik_backup_t_y }}.rsc"
+        content: "{{ gw_yesterday_changed }}"
+        mode: "0600"
+
+    - name: Run the pull with a changed configuration
+      ansible.builtin.shell:
+        cmd: rm -f /tmp/kuma-pushes && {{ run_with_env }}
+        executable: /bin/bash
+      environment:
+        TZ: Etc/GMT+12
+      register: mikrotik_backup_t_changed
+      changed_when: true
+
+    - name: Read the pushes of the changed run
+      ansible.builtin.command: cat /tmp/kuma-pushes
+      register: mikrotik_backup_t_changed_pushes
+      changed_when: false
+
+    - name: Stat the diff file
+      ansible.builtin.stat:
+        path: "{{ backup_dir }}/gw/home-01-{{ mikrotik_backup_t_d }}.rsc.diff"
+      register: mikrotik_backup_t_diff_stat
+
+    - name: Read the diff file
+      ansible.builtin.slurp:
+        src: "{{ backup_dir }}/gw/home-01-{{ mikrotik_backup_t_d }}.rsc.diff"
+      register: mikrotik_backup_t_diff
+
+    - name: Assert a change pushes down naming the menus, and logs and saves the diff
+      ansible.builtin.assert:
+        that:
+          - mikrotik_backup_t_changed.rc == 0
+          - _drift | length == 1
+          - _drift[0].status == 'down'
+          - "_drift[0].msg == 'config changed: gw: 3 line(s) in /ip firewall filter, /ip service'"
+          - _fresh | length == 1
+          - _fresh[0].url == 'https://kuma.invalid/api/push/molecule?status=up&msg=OK'
+          - mikrotik_backup_t_diff_stat.stat.mode == '0600'
+          - "'-/ip service set telnet disabled=yes' in _diff"
+          - "'-/ip firewall filter add action=drop chain=input comment=\"drop the rest\"' in _diff"
+          - "'+/ip firewall filter add action=drop chain=input comment=\"drop the rest\"' in _diff"
+          - "'--- home-01-' ~ mikrotik_backup_t_y ~ '.rsc' in _diff"
+          - "'+++ home-01-' ~ mikrotik_backup_t_d ~ '.rsc' in _diff"
+          - _diff | select('search', '\t') | list | length == 0
+          - "'mikrotik-backup: gw: drift: -/ip service set telnet disabled=yes' in mikrotik_backup_t_changed.stdout_lines"
+          - "'mikrotik-backup: sw: drift: no configuration change since ' ~ mikrotik_backup_t_y in mikrotik_backup_t_changed.stdout_lines"
+        fail_msg: "{{ mikrotik_backup_t_changed_pushes.stdout_lines }} / {{ mikrotik_backup_t_changed.stdout_lines }}"
+      vars:
+        _calls: "{{ mikrotik_backup_t_changed_pushes.stdout_lines | map('from_json') | list }}"
+        _drift: "{{ _calls | selectattr('url', 'eq', drift_url) | list }}"
+        _fresh: "{{ _calls | rejectattr('url', 'eq', drift_url) | list }}"
+        _diff: "{{ (mikrotik_backup_t_diff.content | b64decode).splitlines() }}"
+
+    # --- a failed pull: the drift push still goes out, freshness does not ---
+    - name: Remove sw's export from the device
+      ansible.builtin.file:
+        path: "{{ remote_dir }}/home-sw01-{{ mikrotik_backup_t_d }}.rsc"
+        state: absent
+
+    - name: Plant gw's unchanged export from yesterday again
+      ansible.builtin.copy:
+        dest: "{{ backup_dir }}/gw/home-01-{{ mikrotik_backup_t_y }}.rsc"
+        content: "{{ gw_yesterday_same }}"
+        mode: "0600"
+
+    - name: Run the pull while sw fails
+      ansible.builtin.shell:
+        cmd: rm -f /tmp/kuma-pushes && {{ run_with_env }}
+        executable: /bin/bash
+      environment:
+        TZ: Etc/GMT+12
+      register: mikrotik_backup_t_failed
+      changed_when: true
+      failed_when: mikrotik_backup_t_failed.rc != 1
+
+    - name: Read the pushes of the failed run
+      ansible.builtin.command: cat /tmp/kuma-pushes
+      register: mikrotik_backup_t_failed_pushes
+      changed_when: false
+
+    - name: Stat gw's diff file after the unchanged night
+      ansible.builtin.stat:
+        path: "{{ backup_dir }}/gw/home-01-{{ mikrotik_backup_t_d }}.rsc.diff"
+      register: mikrotik_backup_t_diff_after
+
+    - name: Assert only the drift push went out, noting the unchecked device
+      ansible.builtin.assert:
+        that:
+          - _calls | length == 1
+          - _calls[0].url == drift_url
+          - _calls[0].status == 'up'
+          - "_calls[0].msg == 'no config change; sw: not checked, pull failed'"
+          - not mikrotik_backup_t_diff_after.stat.exists
+        fail_msg: "{{ mikrotik_backup_t_failed_pushes.stdout_lines }}"
+      vars:
+        _calls: "{{ mikrotik_backup_t_failed_pushes.stdout_lines | map('from_json') | list }}"

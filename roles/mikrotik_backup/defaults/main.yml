@@ -42,3 +42,11 @@ mikrotik_backup_randomized_delay: 5m
 
 # Uptime Kuma push URL without query string, e.g. https://uptime.example/api/push/<token>
 mikrotik_backup_kuma_push_url: ""
+
+# Config drift check: after the pull, compare each device's .rsc with the
+# previous day's (ignoring the export's date header and section order) and
+# push up/down to its own Kuma monitor. The diff goes to the journal and to
+# <identity>-<YYYYMMDD>.rsc.diff next to the backups.
+mikrotik_backup_drift_check: false
+# A separate push monitor from mikrotik_backup_kuma_push_url; empty skips the push
+mikrotik_backup_drift_kuma_push_url: ""

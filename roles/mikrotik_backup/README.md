@@ -10,6 +10,11 @@ only **collects**: an on-device scheduler must already write
 **today's** pair from each device into `/var/lib/mikrotik-backup/<name>/`
 (directories `0700`, files `0600`) and prunes old local copies.
 
+With `mikrotik_backup_drift_check: true`, each night's `.rsc` is also
+compared with the previous night's and the result goes to a second Kuma push
+monitor, so a configuration change nobody meant to make shows up the next
+morning; see [Config drift check](#config-drift-check).
+
 Files land in a local directory that is meant to be picked up by
 [`danmwallace.linux.restic_backup`](../restic_backup/README.md), which ships
 them to the NAS with snapshot history. A device failure never stops the other
@@ -49,6 +54,8 @@ service exit non-zero.
 | `mikrotik_backup_schedule` | str | no | `"*-*-* 01:15:00 America/New_York"` | systemd `OnCalendar` expression for the timer. Keep the trailing timezone so the pull stays after the device job across DST. |
 | `mikrotik_backup_randomized_delay` | str | no | `5m` | systemd `RandomizedDelaySec` for the timer. |
 | `mikrotik_backup_kuma_push_url` | str | no | `""` | Uptime Kuma push URL, without a query string. Pinged only after every device succeeded. Empty disables it. **Supply from vault.** |
+| `mikrotik_backup_drift_check` | bool | no | `false` | After the pull, compare each pulled device's `.rsc` with the previous day's and report drift. See [Config drift check](#config-drift-check). |
+| `mikrotik_backup_drift_kuma_push_url` | str | no | `""` | Uptime Kuma push URL, without a query string, for the drift check. A **separate** monitor from `mikrotik_backup_kuma_push_url`. Pushed on every run while the check is on. Empty skips the push (the journal and diff files still get the result). **Supply from vault.** |
 
 ## Dependencies
 
@@ -106,7 +113,7 @@ restic_backup_paths:
    with `IdentitiesOnly yes`, `BatchMode yes`, the pinned host key file and
    `StrictHostKeyChecking yes`.
 7. Writes `/etc/mikrotik-backup/mikrotik-backup.env` (mode `0600`) with
-   `MIKROTIK_BACKUP_KUMA_PUSH_URL`.
+   `MIKROTIK_BACKUP_KUMA_PUSH_URL` and `MIKROTIK_BACKUP_DRIFT_KUMA_PUSH_URL`.
 8. Writes the pull script to `/usr/local/libexec/mikrotik-backup/run` (mode
    `0700`) — see [What the pull script does](#what-the-pull-script-does).
 9. When `mikrotik_backup_verify_connectivity` is true, opens an SFTP session to
@@ -133,14 +140,77 @@ restic_backup_paths:
       and — only when `mikrotik_backup_allow_previous_day` is true — retries with
       yesterday's date. Otherwise the device is marked failed.
    5. On success, sets both files to `0600` and renames them into place
-      atomically, then deletes that device's `*.backup` / `*.rsc` copies older
-      than `mikrotik_backup_retention_days`.
-4. If any device failed, logs `failed devices: ...` to stderr and exits `1`
+      atomically, then deletes that device's `*.backup` / `*.rsc` /
+      `*.rsc.diff` copies older than `mikrotik_backup_retention_days`.
+4. With `mikrotik_backup_drift_check: true`, compares each pulled device's
+   `.rsc` with the previous day's and pushes the result to
+   `MIKROTIK_BACKUP_DRIFT_KUMA_PUSH_URL` — even when another device failed;
+   see [Config drift check](#config-drift-check).
+5. If any device failed, logs `failed devices: ...` to stderr and exits `1`
    without pinging Uptime Kuma.
-5. Otherwise, if `MIKROTIK_BACKUP_KUMA_PUSH_URL` is set, pings it with
+6. Otherwise, if `MIKROTIK_BACKUP_KUMA_PUSH_URL` is set, pings it with
    `?status=up&msg=OK`.
 
 All output goes to the journal: `journalctl -u mikrotik-backup.service`.
+
+## Config drift check
+
+Off by default. With `mikrotik_backup_drift_check: true` and
+`mikrotik_backup_drift_kuma_push_url` set, every run compares, for each device
+it pulled, `<identity>-<stamp>.rsc` with `<identity>-<stamp - 1 day>.rsc` in
+the same local directory (the stamp is the date of the pair it fetched, in
+`mikrotik_backup_device_timezone`). It is read-only towards the devices: it
+only diffs files the pull already brought home.
+
+What counts as a change. Both exports are normalised first:
+
+- The comment block before the first command is dropped. Its first line,
+  `# 2026-12-24 00:30:00 by RouterOS 7.25.3`, changes every night; on
+  home-01 and home-sw01 that was the **only** line that differed between
+  quiet nights (checked over the 15 consecutive nights from 2026-12-07 to
+  12-22). The rest of the block (`# software id`, `# model`,
+  `# serial number`) describes the hardware.
+- Commands are grouped by menu path (`/ip firewall filter`,
+  `/system scheduler`) with a stable sort. The RouterOS 7.24.2 to 7.25.3
+  upgrade rewrote the export in another section order: 244 raw changed lines
+  on home-01, 6 after normalising (the configuration changes made that
+  evening, plus two settings 7.25 newly exports). Entries keep their order
+  inside a menu, because firewall rule order matters.
+- Terse (`/export terse`) and default exports both work: continuation lines
+  and bare `add` / `set` lines belong to the menu above them.
+
+The result:
+
+| Situation | Push | Message (example) |
+| --- | --- | --- |
+| No device changed | `status=up` | `no config change` |
+| A device changed | `status=down` | `config changed: home-01: 3 line(s) in /ip firewall filter, /ip service` |
+| No export from the day before (first night, a gap) | `status=up` | `no config change; home-01: no export from 20261223 to compare` |
+| A device's pull failed | `status=up` unless another changed | `no config change; home-sw01: not checked, pull failed` |
+
+On a change, the unified diff (normalised, menu tags removed) goes to the
+journal (`mikrotik-backup: <name>: drift: ...`, first 200 lines) and to
+`<identity>-<stamp>.rsc.diff` (mode `0600`) next to the backups, where restic
+picks it up. Diff files are pruned with the backups. The service's exit
+status is unaffected: drift is reported, not failed.
+
+**A deliberate change produces exactly one down alert.** Night N compares N
+with N-1, sees the change and pushes down. Night N+1 compares N+1 with N,
+sees nothing new and pushes up, so the monitor clears by itself. Nothing
+needs acknowledging; read the diff, and if the change wasn't yours, act on
+it. A RouterOS upgrade can trigger that one alert too, when the new version
+exports a setting it didn't before or moves an entry within its menu.
+
+Set up the Kuma side as its own **Push** monitor with a heartbeat interval a
+little over a day (e.g. 26 h), so it also goes down if the pulls stop
+running. Keep it separate from the freshness monitor
+(`mikrotik_backup_kuma_push_url`): one says "the backups are current", the
+other "the configuration changed".
+
+The exports RouterOS writes by default hide secrets (`hide-sensitive`), so
+the diff in the journal holds no passwords. If your device job exports with
+`show-sensitive`, the journal (readable by `adm` / `wheel` members) would
+get changed secrets too; leave the check off or change the export.
 
 ## Device bootstrap
 

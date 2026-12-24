@@ -282,3 +282,6 @@
           - mikrotik_backup_t_real_pkg_mgr != 'atomic_container'
           - _mikrotik_backup_binary_check is skipped
           - mikrotik_backup_t_repkg_bin.stdout | length > 0
+
+- name: Verify the config drift check
+  ansible.builtin.import_playbook: verify_drift.yml
