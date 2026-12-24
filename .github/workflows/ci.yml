@@ -109,11 +109,14 @@ jobs:
           python-version: "3.15"
       - name: Install molecule
         run: pip install ansible-core molecule
-      # create.yml/destroy.yml drive the instance from localhost with these
-      # modules; the collection under test and its galaxy.yml dependencies are
-      # installed by each scenario's own dependency step.
-      - name: Install collections the scenarios use on localhost
-        run: ansible-galaxy collection install containers.podman
+      # create.yml/destroy.yml drive the instance with containers.podman from
+      # localhost. The collection under test and its galaxy.yml dependencies are
+      # installed by each scenario's dependency step; the rest are collections
+      # the roles or scenarios use without declaring them (same set as lint).
+      - name: Install collections the scenarios use
+        run: >-
+          ansible-galaxy collection install
+          containers.podman ansible.posix community.general community.docker
       # The scenarios boot systemd as PID 1 in privileged containers (cgroup
       # mounts, nested Docker/Podman). Rootless Podman on the runner has no
       # delegated cgroup tree and Ubuntu 24.04 restricts unprivileged user
@@ -132,6 +135,14 @@ jobs:
         env:
           SCENARIO: ${{ matrix.scenario }}
         run: molecule test --scenario-name "$SCENARIO"
+      # Molecule destroys the instance on failure, so leave the host's view:
+      # which containers died, with what exit code, and any AppArmor denials.
+      - name: Show container exits and AppArmor denials
+        if: failure()
+        run: |
+          podman events --stream=false --since 1h --filter event=died \
+            --format '{{.Time}} {{.Name}} exit={{.ContainerExitCode}}' || true
+          sudo dmesg | grep -i 'apparmor="DENIED"' | tail -n 50 || true
 
   tag-check:
     name: release-tag audit
