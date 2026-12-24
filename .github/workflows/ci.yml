@@ -147,6 +147,17 @@ jobs:
             echo "::endgroup::"
           done
           sudo dmesg | grep -i 'apparmor="DENIED"' | tail -n 50 || true
+      - name: TEMP debug restic systemd boot
+        if: failure() && matrix.role == 'restic_backup'
+        run: |
+          img=localhost/restic-backup-molecule
+          for opts in "--cap-add SYS_ADMIN" "--cap-add SYS_ADMIN --security-opt apparmor=unconfined" "--cap-add SYS_ADMIN --security-opt seccomp=unconfined" "--cap-add SYS_ADMIN --security-opt unmask=ALL" "--privileged" ""; do
+            echo "::group::opts=[$opts]"
+            timeout 25 podman run --rm --name dbg --systemd=always $opts -e SYSTEMD_LOG_LEVEL=debug -e SYSTEMD_LOG_TARGET=console $img /sbin/init 2>&1 | tail -n 40
+            echo "exit=${PIPESTATUS[0]}"
+            podman rm -f dbg >/dev/null 2>&1 || true
+            echo "::endgroup::"
+          done
 
   tag-check:
     name: release-tag audit
