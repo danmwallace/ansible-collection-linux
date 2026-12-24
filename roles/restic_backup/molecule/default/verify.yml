@@ -302,6 +302,16 @@
           - _prunes.stdout | int == 1
           - (_stamp.content | default('') | b64decode | trim) == _today.stdout
 
+    # --- a snapshot left behind by a killed run ---
+    # The outer script deletes it before the reachability probe, so it doesn't
+    # linger while a roaming host is away from the NAS. The skipped run below
+    # never gets to its own snapshot or EXIT trap, so only that early cleanup
+    # can remove it.
+    - name: Leave a stale read-only snapshot behind, as a killed run would
+      ansible.builtin.command:
+        cmd: btrfs subvolume snapshot -r /srv/app /srv/app/.restic-backup-snapshot
+        creates: /srv/app/.restic-backup-snapshot
+
     - name: Stop sshd so the NAS is unreachable
       ansible.builtin.systemd:
         name: sshd
@@ -338,14 +348,66 @@
           - "'NAS unreachable, skipping this run' in _skipped.stdout"
           - _count_after_skip.stdout | int == 2
 
-    - name: Stat the snapshot directory after the runs
+    - name: Stat the snapshot directory after the skipped run
       ansible.builtin.stat:
         path: /srv/app/.restic-backup-snapshot
       register: _snapdir
 
-    - name: Assert the snapshot was removed
+    - name: Assert the stale snapshot was removed although the run skipped
       ansible.builtin.assert:
         that: not _snapdir.stat.exists
+
+    # A reachable run must clear a stale snapshot before taking its own: the
+    # fake btrfs, like the real one, refuses to snapshot onto an existing path.
+    - name: Read the latest snapshot ID before the run with a stale snapshot
+      ansible.builtin.shell:
+        cmd: >-
+          {{ restic_env }} restic snapshots --json latest
+          | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])'
+        executable: /bin/bash
+      register: _latest_before_stale
+      changed_when: false
+
+    - name: Leave a stale read-only snapshot behind before a reachable run
+      ansible.builtin.command:
+        cmd: btrfs subvolume snapshot -r /srv/app /srv/app/.restic-backup-snapshot
+        creates: /srv/app/.restic-backup-snapshot
+
+    - name: Run the backup service with the stale snapshot in place
+      ansible.builtin.systemd:
+        name: restic-backup.service
+        state: started
+      failed_when: false
+
+    - name: Read the service result and recent log  # noqa command-instead-of-module
+      ansible.builtin.shell:
+        cmd: systemctl show -p Result --value restic-backup.service; journalctl -u restic-backup.service --no-pager -n 20
+        executable: /bin/bash
+      register: _stale_run
+      changed_when: false
+
+    - name: Stat the snapshot directory after the reachable run
+      ansible.builtin.stat:
+        path: /srv/app/.restic-backup-snapshot
+      register: _snapdir_after_stale
+
+    # Not a snapshot count: --keep-hourly folds runs within the same hour.
+    - name: Read the latest snapshot ID after the run with a stale snapshot
+      ansible.builtin.shell:
+        cmd: >-
+          {{ restic_env }} restic snapshots --json latest
+          | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])'
+        executable: /bin/bash
+      register: _latest_after_stale
+      changed_when: false
+
+    - name: Assert the run replaced the stale snapshot, backed up and cleaned up
+      ansible.builtin.assert:
+        that:
+          - _stale_run.stdout_lines[0] == 'success'
+          - not _snapdir_after_stale.stat.exists
+          - _latest_after_stale.stdout != _latest_before_stale.stdout
+        fail_msg: "{{ _stale_run.stdout }}"
 
     - name: Read the exclude file
       ansible.builtin.slurp:
@@ -355,6 +417,49 @@
     - name: Assert the snapshot directory is excluded
       ansible.builtin.assert:
         that: "'/srv/app/.restic-backup-snapshot' in (_excludes.content | b64decode).splitlines()"
+
+    # --- restic_backup_prune_max_age_days (roaming hosts that miss the weekday) ---
+    - name: Read the instance's ISO weekday and date
+      ansible.builtin.command: date +'%u %F'
+      register: _now
+      changed_when: false
+
+    - name: Re-apply the role with a prune weekday that isn't today and a 7-day max age
+      ansible.builtin.include_role:
+        name: danmwallace.linux.restic_backup
+      vars:
+        restic_backup_prune_weekday: "{{ (_now.stdout.split()[0] | int) % 7 + 1 }}"
+        restic_backup_prune_max_age_days: 7
+
+    # Each run prints the stamp it wrote, then the stamp after the service ran.
+    - name: Write a prune stamp and run the backup service
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          {{ item.stamp }} > /var/lib/restic-backup/last-prune
+          cat /var/lib/restic-backup/last-prune
+          systemctl start restic-backup.service
+          cat /var/lib/restic-backup/last-prune
+        executable: /bin/bash
+      loop:
+        - {label: 10 days old, stamp: date -d '10 days ago' +%F, expect: today}
+        - {label: 2 days old, stamp: date -d '2 days ago' +%F, expect: unchanged}
+        - {label: unparseable, stamp: echo not-a-date, expect: today}
+      loop_control:
+        label: "{{ item.label }}"
+      register: _age_runs
+      changed_when: true
+
+    # Can fail if this run straddles midnight on the instance clock; re-run then.
+    - name: Assert prune ran for an old or unparseable stamp and not for a recent one
+      ansible.builtin.assert:
+        that: >-
+          item.stdout_lines[1] ==
+          (_now.stdout.split()[1] if item.item.expect == 'today' else item.stdout_lines[0])
+        fail_msg: "stamp {{ item.item.label }}: wrote {{ item.stdout_lines[0] }}, now {{ item.stdout_lines[1] }}"
+      loop: "{{ _age_runs.results }}"
+      loop_control:
+        label: "{{ item.item.label }}"
 
     # --- restic_backup_timer_enabled: false (a reinstalled host before its restore) ---
     - name: Re-apply the role with the timer disabled
@@ -441,3 +546,28 @@
         name: danmwallace.linux.restic_backup
       vars:
         restic_backup_install_packages: false
+
+    # --- restic_backup_password must be letters and digits only ---
+    # The assert runs under no_log, so its message is hidden; check which task failed.
+    - name: Apply the role with a password the EnvironmentFile cannot carry
+      block:
+        - name: Run the role expected to fail (bad password)
+          ansible.builtin.include_role:
+            name: danmwallace.linux.restic_backup
+          vars:
+            restic_backup_password: "not valid#1"  # molecule-test-only: fake value, not a real credential
+        - name: Record that the bad password was not caught
+          ansible.builtin.set_fact:
+            _badpw_failed: false
+      rescue:
+        - name: Record which task rejected the bad password
+          ansible.builtin.set_fact:
+            _badpw_failed: true
+            _badpw_task: "{{ ansible_failed_task.name }}"
+
+    - name: Assert the password format is refused before anything is written
+      ansible.builtin.assert:
+        that:
+          - _badpw_failed
+          - _badpw_task == 'Assert the restic password uses only letters and digits'
+        fail_msg: "failed: {{ _badpw_failed }}, task: {{ _badpw_task | default('') }}"
