@@ -145,16 +145,21 @@ All output goes to the journal: `journalctl -u mikrotik-backup.service`.
 ## Device bootstrap
 
 On each RouterOS device (in safe mode), create a restricted backup account and
-authorise the key this role generated. Copy
-`/etc/mikrotik-backup/id_ed25519.pub` from the target to the device first
-(for example with Winbox's Files window), then:
+authorise the key this role generated. Read the public key on the target
+(`cat /etc/mikrotik-backup/id_ed25519.pub`), then:
 
 ```routeros
-/user group add name=backup policy=ssh,ftp,read comment="mikrotik_backup SFTP pull"
-/user add name=backup group=backup address=192.168.70.11/32 password=<long random string>
-/user ssh-keys import public-key-file=id_ed25519.pub user=backup
-/ip service set ssh address=<existing>,192.168.70.11/32
+/user group add name=backup policy=ssh,ftp,read,sensitive comment="mikrotik_backup SFTP pull"
+/user add name=backup group=backup address=192.168.70.11/32 password=([:rndstr length=40 from="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"])
+/user ssh-keys add user=backup key="<contents of id_ed25519.pub>"
+/ip service set ssh available-from=<existing>,192.168.70.11/32
 ```
+
+`sensitive` is required: without it RouterOS answers `Permission denied` for
+the `.backup` file over SFTP while the `.rsc` still downloads, so every pull
+fails. See [Notes](#notes) for what it costs. The password is random and never
+used: once the user has a key, RouterOS's default
+`password-authentication=yes-if-no-key` refuses password logins over SSH.
 
 Get the device's host key for `host_key` from a trusted network and strip the
 hostname:
@@ -197,6 +202,15 @@ collecting the key.
   The account needs the `ftp` policy for SFTP file access, which on RouterOS
   also allows writing and deleting files — the address restriction and key-only
   login are what keep that account contained.
+- **Binary backups need `sensitive`.** RouterOS only serves `.backup` files to
+  accounts whose group has the `sensitive` policy (checked on RouterOS 7.25.3).
+  The same policy also lets the account read secrets in plain text from the
+  SSH CLI (`/export show-sensitive`), including a backup encryption password
+  stored on the device. So whoever holds this role's SSH key can obtain both
+  the encrypted backups and, potentially, the password that opens them. Keep
+  the key on a host you trust, keep the user key-only and address-restricted,
+  and don't store the encryption password on the device if that matters more
+  than the convenience.
 - **Freshness is strict by default.** If the device job did not run today (USB
   unmounted, clock wrong), the device fails and Kuma goes red, even if older
   files exist. `mikrotik_backup_allow_previous_day: true` tolerates one missed
