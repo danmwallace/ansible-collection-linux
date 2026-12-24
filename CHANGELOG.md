@@ -7,6 +7,8 @@ and this collection adheres to [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-24
+
 ### Added
 
 - `restic_backup`: `restic_backup_prune_max_age_days` (default `0`, off).
