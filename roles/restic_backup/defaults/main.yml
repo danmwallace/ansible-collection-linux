@@ -30,6 +30,9 @@ restic_backup_postgres_dumps: []
 restic_backup_mariadb_dumps: []
 # Plain paths (must exist) or shell globs (may match nothing)
 restic_backup_sqlite_dbs: []
+# Globs (matched against the full path; * also matches /) for SQLite files
+# that are deliberately not backed up, so the SQLite guard doesn't report them
+restic_backup_sqlite_ignore: []
 # btrfs subvolumes to snapshot read-only before each run; the backup reads the
 # snapshots mounted over the original paths (needs btrfs-progs)
 restic_backup_btrfs_snapshot_subvolumes: []

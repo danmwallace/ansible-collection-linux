@@ -1,0 +1,247 @@
+---
+# The SQLite guard: a SQLite file under restic_backup_paths that the excludes
+# drop and no restic_backup_sqlite_dbs dump covers must turn the Kuma push
+# down while the run itself still succeeds. Imported at the end of verify.yml.
+#
+# Real curl talks to a stand-in Kuma (python3 -m http.server), so the test also
+# covers how the message is URL-encoded on the wire.
+- name: Verify the SQLite guard
+  hosts: molecule
+  gather_facts: true
+  vars_files:
+    - vars/role.yml
+  vars:
+    restic_env: "set -a; . /etc/restic-backup/restic-backup.env; set +a;"
+    guard_kuma_url: http://127.0.0.1:8999/api/push/molecule
+    # Prints one JSON object per push the stand-in Kuma received, decoded.
+    guard_read_pushes: |
+      set -o pipefail
+      journalctl -u molecule-kuma.service --no-pager -o cat | python3 -c '
+      import json, re, sys, urllib.parse
+      for line in sys.stdin:
+          m = re.search(r"\"GET /api/push/molecule\?(\S*) HTTP", line)
+          if m:
+              print(json.dumps(dict(urllib.parse.parse_qsl(m.group(1)))))
+      '
+  pre_tasks:
+    - name: Read the test NAS host key
+      ansible.builtin.slurp:
+        src: /tmp/molecule-nas-host-key
+      register: _molecule_host_key
+  tasks:
+    - name: Ensure the stand-in Kuma directory exists
+      ansible.builtin.file:
+        path: /srv/kuma/api/push
+        state: directory
+        mode: "0755"
+
+    - name: Ensure the stand-in Kuma push path exists
+      ansible.builtin.copy:
+        dest: /srv/kuma/api/push/molecule
+        content: "ok\n"
+        mode: "0644"
+
+    - name: Start the stand-in Kuma
+      ansible.builtin.command:
+        cmd: >-
+          systemd-run --unit molecule-kuma --property Environment=PYTHONUNBUFFERED=1
+          python3 -m http.server 8999 --bind 127.0.0.1 --directory /srv/kuma
+        creates: /run/systemd/transient/molecule-kuma.service
+
+    - name: Wait for the stand-in Kuma to listen
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 8999
+        timeout: 30
+
+    # newapp/app.db: dropped by the "/srv/app/**/*.db" exclude, not dumped -> reported.
+    # skip/inner.db: inside the excluded /srv/app/skip directory -> reported.
+    # ignored/cache.db: excluded, but matches restic_backup_sqlite_ignore -> quiet.
+    # plain.sqlite: not excluded, so backed up as a file -> quiet.
+    # data/notsqlite.db: excluded, but no SQLite header -> quiet.
+    # newapp/app.db-wal: part of app.db, never reported on its own.
+    - name: Ensure the guard's SQLite fixtures exist
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          mkdir -p /srv/app/newapp /srv/app/ignored /srv/app/skip
+          for f in /srv/app/newapp/app.db /srv/app/skip/inner.db /srv/app/ignored/cache.db /srv/app/plain.sqlite; do
+            sqlite3 "$f" "create table if not exists t(v text); insert into t values('$f');"
+          done
+          echo "not a database" > /srv/app/data/notsqlite.db
+          echo "wal stand-in" > /srv/app/newapp/app.db-wal
+        executable: /bin/bash
+        creates: /srv/app/newapp/app.db
+
+    - name: Apply the role with a Kuma URL and an ignore list
+      ansible.builtin.include_role:
+        name: danmwallace.linux.restic_backup
+      vars:
+        restic_backup_install_packages: false
+        restic_backup_kuma_push_url: "{{ guard_kuma_url }}"
+        restic_backup_sqlite_ignore:
+          - /srv/app/ignored/*
+
+    - name: Run a backup while two SQLite files are uncovered
+      ansible.builtin.systemd:
+        name: restic-backup.service
+        state: started
+
+    - name: Read the service result and invocation  # noqa command-instead-of-module
+      ansible.builtin.command: systemctl show -p Result -p InvocationID restic-backup.service
+      register: restic_backup_t_guard_result
+      changed_when: false
+
+    - name: Parse the service result and invocation
+      ansible.builtin.set_fact:
+        restic_backup_t_guard_unit: "{{ dict(restic_backup_t_guard_result.stdout_lines | map('split', '=')) }}"
+
+    - name: Read this run's journal
+      ansible.builtin.command:
+        argv:
+          - journalctl
+          - -u
+          - restic-backup.service
+          - --no-pager
+          - -o
+          - cat
+          - "_SYSTEMD_INVOCATION_ID={{ restic_backup_t_guard_unit.InvocationID }}"
+      register: restic_backup_t_guard_journal
+      changed_when: false
+
+    - name: List the guard fixtures in the latest snapshot
+      ansible.builtin.shell:
+        cmd: "{{ restic_env }} restic ls latest /srv/app/plain.sqlite /srv/app/newapp/app.db"
+        executable: /bin/bash
+      register: restic_backup_t_guard_ls
+      changed_when: false
+
+    - name: Read the pushes the stand-in Kuma received
+      ansible.builtin.shell:
+        cmd: "{{ guard_read_pushes }}"
+        executable: /bin/bash
+      register: restic_backup_t_guard_pushes
+      changed_when: false
+      # journald ingests the stand-in's log asynchronously; wait for push 1.
+      until: restic_backup_t_guard_pushes.stdout_lines | length >= 1
+      retries: 10
+      delay: 1
+
+    - name: Assert the run succeeded, logged both files and pushed down naming them
+      ansible.builtin.assert:
+        that:
+          - restic_backup_t_guard_unit.Result == 'success'
+          - "'/srv/app/plain.sqlite' in restic_backup_t_guard_ls.stdout_lines"
+          - "'/srv/app/newapp/app.db' not in restic_backup_t_guard_ls.stdout_lines"
+          - (_warning ~ '/srv/app/newapp/app.db') in _journal
+          - (_warning ~ '/srv/app/skip/inner.db') in _journal
+          - _journal | select('search', 'not backed up') | list | length == 2
+          - _push.status == 'down'
+          - '_push.msg.startswith("2 SQLite file(s) excluded without a dump: ")'
+          - "'/srv/app/newapp/app.db' in _push.msg"
+          - "'/srv/app/skip/inner.db' in _push.msg"
+          - "'cache.db' not in _push.msg"
+          - "'plain.sqlite' not in _push.msg"
+          - "'notsqlite' not in _push.msg"
+          - "'app.db-wal' not in _push.msg"
+          - "'state.db' not in _push.msg"
+        fail_msg: >-
+          result {{ restic_backup_t_guard_result.stdout_lines }},
+          pushes {{ restic_backup_t_guard_pushes.stdout_lines }},
+          journal {{ _journal }}
+      vars:
+        _push: "{{ restic_backup_t_guard_pushes.stdout_lines[-1] | default('{}') | from_json }}"
+        _journal: "{{ restic_backup_t_guard_journal.stdout_lines }}"
+        _warning: "restic-backup: WARNING: SQLite database not backed up (excluded, no dump, not ignored): "
+
+    # Kuma keeps the message with each heartbeat; a long list must not bloat it.
+    - name: Ensure many more uncovered SQLite files exist
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          mkdir -p /srv/app/newapp/many
+          for i in $(seq 1 20); do
+            sqlite3 "/srv/app/newapp/many/database-with-a-long-name-$i.db" "create table if not exists t(v text);"
+          done
+        executable: /bin/bash
+        creates: /srv/app/newapp/many/database-with-a-long-name-20.db
+
+    - name: Run a backup with 22 uncovered SQLite files
+      ansible.builtin.systemd:
+        name: restic-backup.service
+        state: started
+
+    - name: Read the pushes after the long run
+      ansible.builtin.shell:
+        cmd: "{{ guard_read_pushes }}"
+        executable: /bin/bash
+      register: restic_backup_t_guard_long_pushes
+      changed_when: false
+      # journald ingests the stand-in's log asynchronously; wait for push 2.
+      until: restic_backup_t_guard_long_pushes.stdout_lines | length >= 2
+      retries: 10
+      delay: 1
+
+    - name: Assert the long message is truncated and points at the journal
+      ansible.builtin.assert:
+        that:
+          - _push.status == 'down'
+          - '_push.msg.startswith("22 SQLite file(s) excluded without a dump: ")'
+          - _push.msg.endswith(' ... (see journal)')
+          - _push.msg | length <= 230
+        fail_msg: "{{ _push | to_json }}"
+      vars:
+        _push: "{{ restic_backup_t_guard_long_pushes.stdout_lines[-1] | default('{}') | from_json }}"
+
+    - name: Apply the role with every SQLite file covered by a dump or the ignore list
+      ansible.builtin.include_role:
+        name: danmwallace.linux.restic_backup
+      vars:
+        restic_backup_install_packages: false
+        restic_backup_kuma_push_url: "{{ guard_kuma_url }}"
+        restic_backup_sqlite_dbs:
+          - /srv/app/data/state.db
+          - /srv/app/data/profiles/*/state.db
+          - "/srv/app/data/lit[1].db"
+          - /srv/app/newapp/*.db
+          - /srv/app/newapp/many/*.db
+        restic_backup_sqlite_ignore:
+          - /srv/app/ignored/*
+          - /srv/app/skip/*
+
+    - name: Run a backup with no uncovered SQLite files
+      ansible.builtin.systemd:
+        name: restic-backup.service
+        state: started
+
+    - name: Read the pushes after the covered run
+      ansible.builtin.shell:
+        cmd: "{{ guard_read_pushes }}"
+        executable: /bin/bash
+      register: restic_backup_t_guard_ok_pushes
+      changed_when: false
+      # journald ingests the stand-in's log asynchronously; wait for push 3.
+      until: restic_backup_t_guard_ok_pushes.stdout_lines | length >= 3
+      retries: 10
+      delay: 1
+
+    - name: List the new app's dump in the latest snapshot
+      ansible.builtin.shell:
+        cmd: "{{ restic_env }} restic ls latest /var/lib/restic-backup/dumps/sqlite"
+        executable: /bin/bash
+      register: restic_backup_t_guard_ok_ls
+      changed_when: false
+
+    - name: Assert covered databases push up with the usual message
+      ansible.builtin.assert:
+        that:
+          - "_push == {'status': 'up', 'msg': 'OK'}"
+          - "'/var/lib/restic-backup/dumps/sqlite/srv_app_newapp_app.db' in restic_backup_t_guard_ok_ls.stdout_lines"
+        fail_msg: "{{ restic_backup_t_guard_ok_pushes.stdout_lines }}"
+      vars:
+        _push: "{{ restic_backup_t_guard_ok_pushes.stdout_lines[-1] | default('{}') | from_json }}"
+
+    - name: Stop the stand-in Kuma
+      ansible.builtin.systemd:
+        name: molecule-kuma.service
+        state: stopped

@@ -53,6 +53,7 @@ mains power or reachable to the NAS — see
 | `restic_backup_postgres_dumps` | list of dict | no | `[]` | Postgres containers to dump with `pg_dumpall` before each backup. Each entry: `container` (Podman container name, required), `user` (Postgres superuser inside the container, required). |
 | `restic_backup_mariadb_dumps` | list of dict | no | `[]` | MariaDB containers to dump with `mariadb-dump`. Each entry: `container` (Podman container name, required). The root password is read from `MARIADB_ROOT_PASSWORD` inside the container. |
 | `restic_backup_sqlite_dbs` | list of str | no | `[]` | SQLite databases captured with the online `.backup` command. Plain paths must exist; entries containing `*` or `?` are expanded as shell globs at run time and may match nothing. |
+| `restic_backup_sqlite_ignore` | list of str | no | `[]` | SQLite files the [SQLite guard](#sqlite-guard) does not report, as shell globs matched against the full path (`*` also matches `/`, so `/home/me/.cache/*` covers everything below it). For databases that are deliberately not backed up. |
 | `restic_backup_btrfs_snapshot_subvolumes` | list of str | no | `[]` | btrfs subvolume mount points to snapshot read-only as `<subvolume>/.restic-backup-snapshot` before each run and back up from instead of the live subvolume. See [Laptops / roaming hosts](#laptops--roaming-hosts). |
 | `restic_backup_keep_hourly` | int | no | `0` | Hourly snapshots kept by `restic forget`. `0` omits `--keep-hourly`. |
 | `restic_backup_keep_daily` | int | no | `7` | Daily snapshots kept by `restic forget`. |
@@ -64,7 +65,7 @@ mains power or reachable to the NAS — see
 | `restic_backup_schedule` | str | no | `"*-*-* 01:30:00"` | systemd `OnCalendar` expression for the timer. |
 | `restic_backup_randomized_delay` | str | no | `30m` | systemd `RandomizedDelaySec` for the timer. |
 | `restic_backup_require_ac_power` | bool | no | `false` | Add `ConditionACPower=true` to the service so runs are skipped on battery. For laptops. |
-| `restic_backup_kuma_push_url` | str | no | `""` | Uptime Kuma push URL, without a query string. Pinged only after a fully successful run. Empty disables it. **Supply from vault.** |
+| `restic_backup_kuma_push_url` | str | no | `""` | Uptime Kuma push URL, without a query string. Pinged only after a fully successful run: `status=up`, or `status=down` naming the files when the [SQLite guard](#sqlite-guard) finds a database that isn't backed up. Empty disables it. **Supply from vault.** |
 | `restic_backup_timer_enabled` | bool | no | `true` | Enable and start the timer. `false` installs the units but leaves the timer disabled and stopped; see [Reinstalling a host](#reinstalling-a-host). |
 | `restic_backup_install_packages` | bool | no | `false` on image-based hosts (`ansible_facts.pkg_mgr == 'atomic_container'`), else `true` | Install `restic` (and `sqlite` / `btrfs-progs` when used) with the `package` module. When `false`, the role only checks that `restic` (and `sqlite3` / `btrfs` when used) is on the `PATH` and fails naming the missing binary. |
 
@@ -187,10 +188,14 @@ timer):
 9. Runs `restic backup --one-file-system --tag nightly` over
    `restic_backup_paths` plus the dump directory, excluding
    `/etc/restic-backup/excludes.txt`.
-10. Runs `restic forget` with the configured retention: `--keep-hourly` is
+10. Runs the [SQLite guard](#sqlite-guard): looks for SQLite databases
+    under `restic_backup_paths` that the new snapshot lacks and no
+    `restic_backup_sqlite_dbs` dump covers, and logs each one. It never
+    fails the run.
+11. Runs `restic forget` with the configured retention: `--keep-hourly` is
     included only when `restic_backup_keep_hourly` is greater than `0`, plus
     the daily/weekly/monthly counts.
-11. On `restic_backup_prune_weekday` (ISO weekday, default `7` = Sunday),
+12. On `restic_backup_prune_weekday` (ISO weekday, default `7` = Sunday),
     and at most once per calendar day — tracked in
     `/var/lib/restic-backup/last-prune` — also runs `restic prune` and
     `restic check --read-data-subset=<restic_backup_check_subset>`. This
@@ -199,13 +204,63 @@ timer):
     `restic_backup_prune_max_age_days` above `0`, they also run on any other
     day once the stamp is at least that many days old, or missing or
     unparseable.
-12. If `RESTIC_BACKUP_KUMA_PUSH_URL` is set, pings it (appending
-    `?status=up&msg=OK`) — only after every prior step has succeeded, since
-    the script runs under `set -euo pipefail`.
+13. If `RESTIC_BACKUP_KUMA_PUSH_URL` is set, pings it — only after every
+    prior step has succeeded, since the script runs under `set -euo
+    pipefail`. Normally with `?status=up&msg=OK`; when the SQLite guard
+    found uncovered databases, with `status=down` and a URL-encoded `msg`
+    naming them.
 
 A `Reload systemd` handler fires when the systemd unit files change, so a
 new schedule or service definition takes effect without a manual
 `daemon-reload`.
+
+## SQLite guard
+
+Hosts usually exclude live SQLite files (`**/*.db*`) and capture them
+through `restic_backup_sqlite_dbs` instead, because a copy of a database
+that is being written can be inconsistent. Nothing used to notice a
+database that the excludes drop but no dump covers, so a new app's
+database could silently never be backed up. After each backup the run now
+checks for that:
+
+1. `find` lists `*.db`, `*.sqlite` and `*.sqlite3` files under
+   `restic_backup_paths` (with `-xdev`, like restic's
+   `--one-file-system`). The dump directory is not scanned.
+2. It drops files that this run dumped (compared by real path), files
+   matching a `restic_backup_sqlite_ignore` glob, and files without the
+   `SQLite format 3` header (a non-SQLite `.db` is not a database at risk).
+   `-wal` and `-shm` files are part of their database and never reported
+   on their own.
+3. For what is left, it asks restic which of those paths the snapshot just
+   written holds (`restic ls --tag nightly latest <files>`). A file the
+   snapshot holds was backed up as a plain file and is fine. The answer
+   comes from restic, so it follows the real exclude rules: patterns,
+   excluded directories and `!` negations alike. Most nights nothing is
+   left after step 2 and restic is not called at all.
+4. Each file still missing (and still present on disk) is logged as
+   `WARNING: SQLite database not backed up (excluded, no dump, not
+   ignored): <path>`.
+
+The run still exits 0, applies retention and prunes as usual. Only the
+Kuma push changes: `status=down` with a message such as `2 SQLite file(s)
+excluded without a dump: /opt/podman/app/data/app.db ...`, cut at about 200
+characters with `... (see journal)`. The monitor goes red on the first run
+with a gap and back to green on the first run without one. If the guard
+cannot list the snapshot, the push is down with that reason.
+
+To clear it, either add the database to `restic_backup_sqlite_dbs` (and
+keep it excluded), or, if it is deliberately not backed up (a cache, a
+container image layer), add a glob for it to `restic_backup_sqlite_ignore`:
+
+```yaml
+restic_backup_sqlite_ignore:
+  - /home/dwallace/.cache/*
+  - /home/dwallace/.local/share/containers/*
+```
+
+A database inside an excluded *directory* counts too: excluded is excluded.
+On a workstation backing up a home directory, expect to list cache and
+container storage directories once.
 
 ## NAS bootstrap
 
@@ -323,10 +378,13 @@ sudo bash -c 'set -a; . /etc/restic-backup/restic-backup.env; set +a; restic dum
   `#`, quotes) can break how systemd parses the file. The role fails at
   "Assert the restic password uses only letters and digits" otherwise; the
   task runs under `no_log`, so its name is the only explanation shown.
-- Don't put SQLite paths or globs in `restic_backup_paths` or
-  `restic_backup_excludes`. They're dumped separately into
-  `dumps/sqlite/`, which is already covered by the dump directory that's
-  always included in the backup. In `restic_backup_sqlite_dbs`, only
+- Don't add SQLite paths or globs to `restic_backup_paths`. They're
+  dumped separately into `dumps/sqlite/`, which is already covered by the
+  dump directory that's always included in the backup. Excluding the live
+  file and its `-wal` / `-shm` in `restic_backup_excludes` is usual, so the
+  snapshot doesn't also hold a possibly inconsistent copy; the
+  [SQLite guard](#sqlite-guard) reports an excluded database that has no
+  dump. In `restic_backup_sqlite_dbs`, only
   entries containing `*` or `?` are treated as shell globs (expanded with
   `nullglob`, so they can silently match nothing); everything else —
   including a literal `[` — is a literal path, and the run fails if it
