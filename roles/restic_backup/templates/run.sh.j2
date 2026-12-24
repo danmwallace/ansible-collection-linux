@@ -114,8 +114,29 @@ restic forget {% if (restic_backup_keep_hourly | int) > 0 %}--keep-hourly {{ res
 
 # Hosts that run more than once a day must still prune only once on the prune weekday.
 prune_stamp=/var/lib/restic-backup/last-prune
-if [ "$(date +%u)" = "{{ restic_backup_prune_weekday }}" ] && [ "$(cat "$prune_stamp" 2>/dev/null || true)" != "$(date +%F)" ]; then
-  log "weekly prune and integrity check"
+last_prune="$(cat "$prune_stamp" 2>/dev/null || true)"
+prune_reason=""
+if [ "$last_prune" != "$(date +%F)" ]; then
+  if [ "$(date +%u)" = "{{ restic_backup_prune_weekday }}" ]; then
+    prune_reason="weekly prune and integrity check"
+{% if (restic_backup_prune_max_age_days | int) > 0 %}
+  else
+    # Roaming hosts can miss the weekday for weeks. A missing or unparseable
+    # stamp counts as overdue (date -d "" would mean today, so check the format).
+    last_prune_epoch=0
+    if [[ "$last_prune" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+      last_prune_epoch="$(date -d "$last_prune" +%s 2>/dev/null || echo 0)"
+    fi
+    # Both are local midnights; rounding absorbs a DST hour in between.
+    days_since_prune=$(( ($(date -d "$(date +%F)" +%s) - last_prune_epoch + 43200) / 86400 ))
+    if [ "$days_since_prune" -ge {{ restic_backup_prune_max_age_days | int }} ]; then
+      prune_reason="prune and integrity check (last prune: ${last_prune:-never}, max age {{ restic_backup_prune_max_age_days | int }} days)"
+    fi
+{% endif %}
+  fi
+fi
+if [ -n "$prune_reason" ]; then
+  log "$prune_reason"
   restic prune
   restic check --read-data-subset={{ restic_backup_check_subset }}
   date +%F > "$prune_stamp"

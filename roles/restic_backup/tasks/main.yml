@@ -12,6 +12,19 @@
       restic_backup_paths must all be set.
   no_log: true
 
+# A task of its own because no_log hides fail_msg in the output: the task name
+# is what tells the operator why the play stopped.
+- name: Assert the restic password uses only letters and digits
+  ansible.builtin.assert:
+    that:
+      - restic_backup_password is match('^[A-Za-z0-9]+$')
+    fail_msg: >-
+      restic_backup_password must contain only letters and digits. It is written
+      unquoted into the systemd EnvironmentFile /etc/restic-backup/restic-backup.env,
+      where spaces, '#', quotes or backslashes change how systemd parses the value,
+      so the backup service would use a different password than the role.
+  no_log: true
+
 - name: Ensure restic is installed
   ansible.builtin.package:
     name: restic

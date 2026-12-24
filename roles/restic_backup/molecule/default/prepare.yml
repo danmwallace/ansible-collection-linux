@@ -124,6 +124,12 @@
           # molecule stand-in for "btrfs subvolume snapshot -r SRC DST" and "btrfs subvolume delete PATH"
           set -e
           if [ "$1 $2" = "subvolume snapshot" ]; then
+            # Real btrfs would try to nest the new snapshot inside a leftover
+            # read-only one and fail, so a stale snapshot must fail here too.
+            if [ -e "$5" ]; then
+              echo "fake btrfs: $5 already exists" >&2
+              exit 1
+            fi
             mkdir -p "$5"
             rsync -a --exclude .restic-backup-snapshot "$4/" "$5/"
             # Written to the live tree only: a snapshot-based backup must not contain it.

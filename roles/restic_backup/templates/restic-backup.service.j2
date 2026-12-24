@@ -11,6 +11,9 @@ ConditionACPower=true
 # Do not add ProtectHome=, ProtectSystem=strict, ReadOnlyPaths=/home or PrivateMounts=:
 # btrfs snapshots are created inside the backed-up subvolume and bind-mounted from
 # the host view.
+# Do not add ProtectProc= either: with ProtectProc=invisible /proc/1 is unreadable,
+# so the private-namespace guard in the run script would pass outside a private
+# mount namespace.
 Type=oneshot
 EnvironmentFile=/etc/restic-backup/restic-backup.env
 ExecStart=/usr/local/libexec/restic-backup/run

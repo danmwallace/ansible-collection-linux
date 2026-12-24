@@ -115,6 +115,13 @@ argument_specs:
         description: ISO weekday (1 Monday to 7 Sunday) on which prune and check run.
         type: int
         default: 7
+      restic_backup_prune_max_age_days:
+        description:
+          - Also run prune and check when the last prune is at least this many days old, whatever the weekday.
+          - For roaming hosts that can miss the prune weekday. A missing or unparseable stamp counts as overdue.
+          - 0 disables it, leaving only the weekday rule.
+        type: int
+        default: 0
       restic_backup_check_subset:
         description: Value passed to restic check --read-data-subset.
         type: str

@@ -59,6 +59,7 @@ mains power or reachable to the NAS — see
 | `restic_backup_keep_weekly` | int | no | `4` | Weekly snapshots kept by `restic forget`. |
 | `restic_backup_keep_monthly` | int | no | `6` | Monthly snapshots kept by `restic forget`. |
 | `restic_backup_prune_weekday` | int | no | `7` | ISO weekday (1 Monday to 7 Sunday) on which `restic prune` and `restic check` run. |
+| `restic_backup_prune_max_age_days` | int | no | `0` | Also run `restic prune` and `restic check` when the last prune is at least this many days old, whatever the weekday. For roaming hosts that can miss `restic_backup_prune_weekday`. A missing or unparseable stamp counts as overdue. `0` disables it. See [Laptops / roaming hosts](#laptops--roaming-hosts). |
 | `restic_backup_check_subset` | str | no | `"5%"` | Value passed to `restic check --read-data-subset`. |
 | `restic_backup_schedule` | str | no | `"*-*-* 01:30:00"` | systemd `OnCalendar` expression for the timer. |
 | `restic_backup_randomized_delay` | str | no | `30m` | systemd `RandomizedDelaySec` for the timer. |
@@ -108,7 +109,8 @@ role to provide it.
 ## What the Role Does
 
 1. Asserts `restic_backup_password`, `restic_backup_nas_host`,
-   `restic_backup_nas_host_key` and `restic_backup_paths` are all set.
+   `restic_backup_nas_host_key` and `restic_backup_paths` are all set, and
+   that the password is letters and digits only.
 2. Installs `restic` (and `sqlite` if `restic_backup_sqlite_dbs` is
    non-empty, `btrfs-progs` if `restic_backup_btrfs_snapshot_subvolumes` is
    non-empty). With `restic_backup_install_packages: false` (the default on
@@ -193,7 +195,10 @@ timer):
     `/var/lib/restic-backup/last-prune` — also runs `restic prune` and
     `restic check --read-data-subset=<restic_backup_check_subset>`. This
     keeps a host that runs the timer more than once a day (e.g. every 4
-    hours) from pruning and checking on every one of that day's runs.
+    hours) from pruning and checking on every one of that day's runs. With
+    `restic_backup_prune_max_age_days` above `0`, they also run on any other
+    day once the stamp is at least that many days old, or missing or
+    unparseable.
 12. If `RESTIC_BACKUP_KUMA_PUSH_URL` is set, pings it (appending
     `?status=up&msg=OK`) — only after every prior step has succeeded, since
     the script runs under `set -euo pipefail`.
@@ -315,7 +320,9 @@ sudo bash -c 'set -a; . /etc/restic-backup/restic-backup.env; set +a; restic dum
 - `restic_backup_password` must be letters and digits only. It is written
   unquoted into a systemd `EnvironmentFile`
   (`/etc/restic-backup/restic-backup.env`); other characters (spaces,
-  `#`, quotes) can break how systemd parses the file.
+  `#`, quotes) can break how systemd parses the file. The role fails at
+  "Assert the restic password uses only letters and digits" otherwise; the
+  task runs under `no_log`, so its name is the only explanation shown.
 - Don't put SQLite paths or globs in `restic_backup_paths` or
   `restic_backup_excludes`. They're dumped separately into
   `dumps/sqlite/`, which is already covered by the dump directory that's
@@ -383,6 +390,14 @@ on mains power and reachable to the NAS — a laptop, not a server. Together:
   runtime using btrfs storage under a snapshotted path (e.g. Podman's
   `btrfs` storage driver under `/home`) is a common way to hit this; back
   such paths up separately, or exclude and accept they aren't covered.
+- `restic prune` and `restic check` only run when a backup happens on
+  `restic_backup_prune_weekday`. A laptop that is asleep, on battery or away
+  from the NAS every Sunday never prunes or checks, and nothing alerts:
+  `forget` still drops snapshots, but their data stays in the repository.
+  Set `restic_backup_prune_max_age_days` (e.g. `7`) so a run also prunes
+  and checks once the last prune in `/var/lib/restic-backup/last-prune` is
+  that many days old. The weekday rule still applies, and both share the
+  once-a-day guard.
 - The service's `TimeoutStartSec=4h` gives a slow link enough time for a
   normal nightly run, but a laptop's **first** backup of a large home
   directory over a home or remote connection can take much longer than

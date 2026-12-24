@@ -7,6 +7,31 @@ and this collection adheres to [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Added
+
+- `restic_backup`: `restic_backup_prune_max_age_days` (default `0`, off).
+  Above `0`, a run also prunes and checks when
+  `/var/lib/restic-backup/last-prune` is at least that many days old, or
+  missing or unparseable, whatever the weekday. For roaming hosts that miss
+  `restic_backup_prune_weekday`: before, a laptop asleep or away every
+  Sunday never pruned or checked its repository, with no alert. The weekday
+  rule and the once-a-day guard are unchanged.
+
+### Changed
+
+- `restic_backup`: the role now fails early unless `restic_backup_password`
+  is letters and digits only (`^[A-Za-z0-9]+$`). The rule was documented
+  but not enforced; the value is written unquoted into a systemd
+  `EnvironmentFile`, where spaces, `#` or quotes change the parsed
+  password. **Potentially breaking:** a play whose password contains any
+  other character now stops at "Assert the restic password uses only
+  letters and digits". Change the repository password (`restic key add`,
+  then `restic key remove` for the old key) before upgrading.
+- `restic_backup`: the service unit's "do not add" comment now also names
+  `ProtectProc=`. With `ProtectProc=invisible`, `/proc/1` is unreadable and
+  the run script's private-namespace guard would pass outside a private
+  mount namespace.
+
 ### Fixed
 
 - `mikrotik_backup`: the README's device bootstrap created the `backup` group
@@ -14,6 +39,16 @@ and this collection adheres to [Semantic Versioning](https://semver.org/spec/v2.
   pull failed with `Permission denied`. It now adds `sensitive`, uses
   `/user ssh-keys add key=` and a generated random password, and a new note
   explains what `sensitive` exposes. Documentation only; the role is unchanged.
+
+### Tests
+
+- `restic_backup`: the molecule scenario now leaves a stale read-only
+  snapshot behind before an unreachable run and before a reachable one,
+  and asserts both remove it (the reachable one then backs up). The fake
+  `btrfs` refuses to snapshot onto an existing path, as the real one does
+  with a leftover read-only snapshot. It also covers prune by age (a
+  10-day-old or unparseable stamp prunes, a 2-day-old one doesn't) and the
+  password format check.
 
 ## [2.0.1] - 2026-11-26
 
