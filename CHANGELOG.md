@@ -24,18 +24,36 @@ and this collection adheres to [Semantic Versioning](https://semver.org/spec/v2.
   one down alert that clears the next night. The pull's exit status and the
   freshness push are unchanged. `*.rsc.diff` files are pruned with the
   backups.
+- `restic_backup`: a SQLite guard. After each backup the run looks for
+  SQLite files (`*.db`, `*.sqlite`, `*.sqlite3` with a SQLite header) under
+  `restic_backup_paths` that the new snapshot lacks and no
+  `restic_backup_sqlite_dbs` dump covers, such as a new app's database
+  dropped by a `**/*.db*` exclude. restic itself says which files the
+  snapshot holds (`restic ls`), so the check follows the real exclude
+  rules. The run still exits 0, but logs each file and pushes
+  `status=down` to Uptime Kuma with a message naming them. New
+  `restic_backup_sqlite_ignore` (default `[]`) lists globs for databases
+  that are deliberately not backed up. **Behaviour change:** a host that
+  already has such a gap (for example a home directory with SQLite files
+  under an excluded cache or container storage directory) turns its Kuma
+  monitor red on the first run after the upgrade, until the files are
+  dumped or ignored.
 
 ### Fixed
 
 - Molecule: `raspberry_pi_network_toolkit` verify no longer asserts literal Portainer, Netdata, Uptime Kuma, socket-proxy and testssl.sh versions; it reads them from the role's `defaults/main.yml`, so a Renovate bump keeps verify passing. The Netdata (`v2.13.0`) and Uptime Kuma (`2.5.12`) literals were already stale against the defaults on `main`.
 
 ### Tests
-
 - `mikrotik_backup`: the molecule scenario covers the drift check with no
   previous export, an unchanged configuration exported with another header
   and section order, a changed one (firewall rule order and a removed
   line), and a failed pull, which still sends the drift push but not the
   freshness one.
+- `restic_backup`: the molecule scenario runs a stand-in Kuma and checks
+  that an excluded, undumped database pushes `status=down` naming it (and
+  one inside an excluded directory), that ignored, non-SQLite, dumped and
+  normally backed-up files are not reported, that a long list is cut, and
+  that covering every database pushes `status=up` again.
 
 ## [2.1.0] - 2026-12-24
 

@@ -571,3 +571,6 @@
           - _badpw_failed
           - _badpw_task == 'Assert the restic password uses only letters and digits'
         fail_msg: "failed: {{ _badpw_failed }}, task: {{ _badpw_task | default('') }}"
+
+- name: Verify the SQLite guard
+  ansible.builtin.import_playbook: verify_sqlite_guard.yml

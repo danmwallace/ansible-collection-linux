@@ -87,6 +87,17 @@ argument_specs:
         type: list
         elements: str
         default: []
+      restic_backup_sqlite_ignore:
+        description:
+          - SQLite files the SQLite guard does not report, as shell globs matched against the full path.
+            C(*) also matches C(/), so C(/home/me/.cache/*) covers everything below that directory.
+          - After each backup the run looks for SQLite files (C(*.db), C(*.sqlite), C(*.sqlite3) with a
+            SQLite header) under restic_backup_paths that the new snapshot lacks and restic_backup_sqlite_dbs
+            does not dump. It still exits 0, but logs them and pushes C(status=down) to Uptime Kuma.
+            List the databases that are deliberately not backed up here.
+        type: list
+        elements: str
+        default: []
       restic_backup_btrfs_snapshot_subvolumes:
         description:
           - btrfs subvolume mount points to snapshot read-only as <subvolume>/.restic-backup-snapshot before each run.
@@ -139,7 +150,10 @@ argument_specs:
         type: bool
         default: false
       restic_backup_kuma_push_url:
-        description: Uptime Kuma push URL without a query string. Pinged only after a fully successful run. Empty disables it. Supply from vault.
+        description:
+          - Uptime Kuma push URL without a query string. Pinged only after a fully successful run. Empty disables it. Supply from vault.
+          - The push is status=up, or status=down with a message naming the files when the SQLite guard finds a
+            database under restic_backup_paths that is excluded, not dumped and not in restic_backup_sqlite_ignore.
         type: str
         default: ""
         no_log: true

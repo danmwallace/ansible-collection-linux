@@ -5,6 +5,72 @@ set -euo pipefail
 dumps=/var/lib/restic-backup/dumps
 log() { printf 'restic-backup: %s\n' "$*"; }
 
+# SQLite guard: finds SQLite databases under restic_backup_paths that the
+# snapshot just written lacks and no restic_backup_sqlite_dbs dump covers, such
+# as a new app's database dropped by a "**/*.db*" exclude. restic itself says
+# which candidates the snapshot holds (restic ls), so its exclude rules
+# (patterns, excluded directories, "!" negation) apply exactly instead of being
+# re-implemented here. Never fails the run: the result goes to the journal and
+# to the Kuma push.
+sqlite_guard_paths=({{ restic_backup_paths | map('quote') | join(' ') }})
+sqlite_guard_ignore=({{ restic_backup_sqlite_ignore | map('quote') | join(' ') }})
+sqlite_guard_problem=""
+{# Raw: bash ${#var} would otherwise open a Jinja comment. #}
+{% raw %}
+sqlite_guard() {
+  local f real pattern listing summary
+  local -a candidates=() uncovered=()
+  local -A in_snapshot=()
+
+  [ "${#sqlite_guard_paths[@]}" -gt 0 ] || return 0
+  # -xdev matches restic's --one-file-system. find errors (a file vanishing
+  # mid-walk) only shorten the list; the process substitution ignores them.
+  while IFS= read -r -d '' f; do
+    real="$(realpath -- "$f" 2>/dev/null || printf '%s' "$f")"
+    [ -z "${sqlite_dumped[$real]:-}" ] || continue
+    for pattern in "${sqlite_guard_ignore[@]}"; do
+      # shellcheck disable=SC2053  # unquoted on purpose: a glob match
+      [[ $f == $pattern ]] && continue 2
+    done
+    # Only real SQLite files: the header is "SQLite format 3" plus a NUL.
+    # tr keeps a NUL inside the first 15 bytes from faking a match.
+    [ "$(head -c 15 -- "$f" 2>/dev/null | tr '\0' '.')" = "SQLite format 3" ] || continue
+    candidates+=("$f")
+  done < <(find "${sqlite_guard_paths[@]}" -xdev -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0 2>/dev/null)
+  [ "${#candidates[@]}" -gt 0 ] || return 0
+
+  if ! listing="$(restic ls --tag nightly latest "${candidates[@]}")"; then
+    log "WARNING: SQLite guard could not list the new snapshot; not checked this run"
+    sqlite_guard_problem="SQLite guard could not list the snapshot; not checked this run"
+    return 0
+  fi
+  while IFS= read -r f; do
+    in_snapshot["$f"]=1
+  done <<< "$listing"
+  for f in "${candidates[@]}"; do
+    # A database deleted during the backup is not a gap.
+    if [ -z "${in_snapshot[$f]:-}" ] && [ -e "$f" ]; then
+      uncovered+=("$f")
+    fi
+  done
+  [ "${#uncovered[@]}" -gt 0 ] || return 0
+
+  for f in "${uncovered[@]}"; do
+    log "WARNING: SQLite database not backed up (excluded, no dump, not ignored): $f"
+  done
+  # Kuma stores the message with the heartbeat: keep it short, the journal has the full list.
+  summary="${#uncovered[@]} SQLite file(s) excluded without a dump:"
+  for f in "${uncovered[@]}"; do
+    if [ $(( ${#summary} + ${#f} )) -gt 200 ]; then
+      summary="$summary ... (see journal)"
+      break
+    fi
+    summary="$summary $f"
+  done
+  sqlite_guard_problem="$summary"
+}
+{% endraw %}
+
 # Everything in this block runs once, in the outer process. A re-exec inside a
 # private mount namespace (btrfs snapshots) sets RESTIC_BACKUP_IN_NAMESPACE and
 # inherits the lock instead of taking it again.
@@ -83,6 +149,8 @@ podman exec {{ db.container | quote }} pg_dumpall -U {{ db.user | quote }} | gzi
 log "dumping mariadb container {{ db.container }}"
 podman exec {{ db.container | quote }} sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump --all-databases --single-transaction -uroot' | gzip > "$dumps/{{ db.container }}.sql.gz"
 {% endfor %}
+# Real paths of the databases dumped below, for the SQLite guard after the backup.
+declare -A sqlite_dumped=()
 {% if restic_backup_sqlite_dbs | length > 0 %}
 shopt -s nullglob
 {% for entry in restic_backup_sqlite_dbs %}
@@ -96,6 +164,7 @@ for f in {{ entry | quote }}; do
   name="${name//\//_}"
   log "backing up sqlite database $f"
   sqlite3 "$f" ".backup '$dumps/sqlite/$name'"
+  sqlite_dumped["$(realpath -- "$f")"]=1
 done
 {% endfor %}
 shopt -u nullglob
@@ -108,6 +177,8 @@ restic backup --one-file-system --tag nightly \
   {{ path | quote }} \
 {% endfor %}
   "$dumps"
+
+sqlite_guard
 
 log "applying retention"
 restic forget {% if (restic_backup_keep_hourly | int) > 0 %}--keep-hourly {{ restic_backup_keep_hourly | int }} {% endif %}--keep-daily {{ restic_backup_keep_daily }} --keep-weekly {{ restic_backup_keep_weekly }} --keep-monthly {{ restic_backup_keep_monthly }}
@@ -143,8 +214,15 @@ if [ -n "$prune_reason" ]; then
 fi
 
 if [ -n "${RESTIC_BACKUP_KUMA_PUSH_URL:-}" ]; then
-  log "reporting success to uptime kuma"
-  curl -fsS -m 30 -o /dev/null "${RESTIC_BACKUP_KUMA_PUSH_URL}?status=up&msg=OK"
+  if [ -n "$sqlite_guard_problem" ]; then
+    # The backup itself succeeded; the down push is what makes the gap visible.
+    log "reporting the SQLite gap to uptime kuma as down"
+    curl -fsS -m 30 -o /dev/null -G --data-urlencode "status=down" \
+      --data-urlencode "msg=$sqlite_guard_problem" "${RESTIC_BACKUP_KUMA_PUSH_URL}"
+  else
+    log "reporting success to uptime kuma"
+    curl -fsS -m 30 -o /dev/null "${RESTIC_BACKUP_KUMA_PUSH_URL}?status=up&msg=OK"
+  fi
 fi
 
 log "done"
