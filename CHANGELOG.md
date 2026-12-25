@@ -7,6 +7,8 @@ and this collection adheres to [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-25
+
 ### Added
 
 - `cloudflare_ssl`: an opt-in expiry push for hosts Uptime Kuma can't reach to check themselves (such as one behind a management fence). A non-empty `cloudflare_ssl_expiry_push_url` installs a daily `certbot-expiry-push.timer` that reads the certificate the host serves (`cloudflare_ssl_expiry_push_address`, default `127.0.0.1:443`) and pushes `up` while more than `cloudflare_ssl_expiry_push_warn_days` (25) are left, `down` at or below that or when no certificate can be read. Checking the served certificate catches a failed renewal and a failed deploy hook alike (certbot exits 0 when a deploy hook fails). Setting the URL back to empty removes the timer, units, script and settings file.
