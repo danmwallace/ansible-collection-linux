@@ -1,0 +1,237 @@
+---
+# The expiry push: a host Kuma can't reach (srv01 behind the management fence)
+# reads the certificate it serves and pushes up (more than warn_days left) or
+# down to a Kuma Push monitor. Imported at the end of verify.yml.
+#
+# Real openssl and curl run against a stand-in TLS listener (openssl s_server)
+# and a stand-in Kuma (python3 -m http.server), so the test covers how the
+# served certificate is read and how the message is encoded on the wire.
+- name: Verify the certificate expiry push
+  hosts: molecule
+  gather_facts: true
+  vars:
+    cloudflare_ssl_t_role_vars: &cloudflare_ssl_t_push_role_vars
+      cloudflare_ssl_email: molecule@test.local
+      cloudflare_ssl_api_token: molecule-fake-token  # molecule-test-only: fake value, not a real credential
+      cloudflare_ssl_domains:
+        - ssl.test.local
+      cloudflare_ssl_expiry_push_url: http://127.0.0.1:8999/api/push/molecule
+      cloudflare_ssl_expiry_push_address: 127.0.0.1:8443
+    # Prints the last push the stand-in Kuma received, decoded, as JSON.
+    cloudflare_ssl_t_last_push: |
+      set -o pipefail
+      journalctl -u molecule-kuma.service --no-pager -o cat | python3 -c '
+      import json, re, sys, urllib.parse
+      last = {}
+      for line in sys.stdin:
+          m = re.search(r"\"GET /api/push/molecule\?(\S*) HTTP", line)
+          if m:
+              last = dict(urllib.parse.parse_qsl(m.group(1), keep_blank_values=True))
+      print(json.dumps(last))
+      '
+  tasks:
+    - name: Ensure the stand-in Kuma directory exists
+      ansible.builtin.file:
+        path: /srv/kuma/api/push
+        state: directory
+        mode: "0755"
+
+    - name: Ensure the stand-in Kuma push path exists
+      ansible.builtin.copy:
+        dest: /srv/kuma/api/push/molecule
+        content: "ok\n"
+        mode: "0644"
+
+    - name: Start the stand-in Kuma
+      ansible.builtin.command:
+        cmd: >-
+          systemd-run --unit molecule-kuma --property Environment=PYTHONUNBUFFERED=1
+          python3 -m http.server 8999 --bind 127.0.0.1 --directory /srv/kuma
+        creates: /run/systemd/transient/molecule-kuma.service
+
+    - name: Wait for the stand-in Kuma to listen
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 8999
+        timeout: 30
+
+    - name: Apply the role with the expiry push enabled
+      ansible.builtin.include_role:
+        name: danmwallace.linux.cloudflare_ssl
+      vars: *cloudflare_ssl_t_push_role_vars
+
+    - name: Stat the push env file
+      ansible.builtin.stat:
+        path: /etc/certbot-expiry-push.env
+      register: cloudflare_ssl_t_env
+
+    - name: Check the push timer is enabled and active
+      ansible.builtin.command: systemctl is-enabled certbot-expiry-push.timer  # noqa command-instead-of-module
+      register: cloudflare_ssl_t_timer_enabled
+      changed_when: false
+
+    - name: Check the push timer is active
+      ansible.builtin.command: systemctl is-active certbot-expiry-push.timer  # noqa command-instead-of-module
+      register: cloudflare_ssl_t_timer_active
+      changed_when: false
+
+    - name: Assert the env file is root-only and the timer runs
+      ansible.builtin.assert:
+        that:
+          - cloudflare_ssl_t_env.stat.exists
+          - cloudflare_ssl_t_env.stat.mode == '0600'
+          - cloudflare_ssl_t_env.stat.pw_name == 'root'
+          - cloudflare_ssl_t_timer_enabled.stdout == 'enabled'
+          - cloudflare_ssl_t_timer_active.stdout == 'active'
+
+    # A 90-day and a 10-day certificate for ssl.test.local (warn_days is 25).
+    - name: Ensure the test certificates exist
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          mkdir -p /srv/tls
+          for d in 90 10; do
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+              -days "$d" -subj /CN=ssl.test.local -addext subjectAltName=DNS:ssl.test.local \
+              -keyout "/srv/tls/$d.key" -out "/srv/tls/$d.crt" 2>/dev/null
+          done
+        executable: /bin/bash
+        creates: /srv/tls/10.crt
+
+    - name: Serve the 90-day certificate
+      ansible.builtin.command:
+        cmd: >-
+          systemd-run --unit molecule-tls
+          openssl s_server -accept 127.0.0.1:8443 -cert /srv/tls/90.crt -key /srv/tls/90.key -quiet
+      changed_when: true
+
+    - name: Wait for the TLS listener
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 8443
+        timeout: 30
+
+    - name: Run the expiry push against the 90-day certificate
+      ansible.builtin.systemd_service:
+        name: certbot-expiry-push.service
+        state: started
+
+    - name: Read the push
+      ansible.builtin.shell:
+        cmd: "{{ cloudflare_ssl_t_last_push }}"
+        executable: /bin/bash
+      register: cloudflare_ssl_t_push_long
+      changed_when: false
+
+    - name: Assert a long-lived certificate pushes up with its days left
+      ansible.builtin.assert:
+        that:
+          - (cloudflare_ssl_t_push_long.stdout | from_json).status == 'up'
+          - "'ssl.test.local' in (cloudflare_ssl_t_push_long.stdout | from_json).msg"
+          - "'89 days left' in (cloudflare_ssl_t_push_long.stdout | from_json).msg"
+        fail_msg: "{{ cloudflare_ssl_t_push_long.stdout }}"
+
+    - name: Serve the 10-day certificate instead
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          systemctl stop molecule-tls.service
+          systemd-run --unit molecule-tls openssl s_server -accept 127.0.0.1:8443 \
+            -cert /srv/tls/10.crt -key /srv/tls/10.key -quiet
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Wait for the TLS listener again
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 8443
+        timeout: 30
+
+    - name: Run the expiry push against the 10-day certificate
+      ansible.builtin.systemd_service:
+        name: certbot-expiry-push.service
+        state: started
+
+    - name: Read the push
+      ansible.builtin.shell:
+        cmd: "{{ cloudflare_ssl_t_last_push }}"
+        executable: /bin/bash
+      register: cloudflare_ssl_t_push_short
+      changed_when: false
+
+    - name: Assert a certificate inside the warning window pushes down
+      ansible.builtin.assert:
+        that:
+          - (cloudflare_ssl_t_push_short.stdout | from_json).status == 'down'
+          - "'9 days left' in (cloudflare_ssl_t_push_short.stdout | from_json).msg"
+        fail_msg: "{{ cloudflare_ssl_t_push_short.stdout }}"
+
+    - name: Stop the TLS listener
+      ansible.builtin.systemd_service:
+        name: molecule-tls.service
+        state: stopped
+
+    - name: Run the expiry push with nothing listening
+      ansible.builtin.systemd_service:
+        name: certbot-expiry-push.service
+        state: started
+
+    - name: Read the push
+      ansible.builtin.shell:
+        cmd: "{{ cloudflare_ssl_t_last_push }}"
+        executable: /bin/bash
+      register: cloudflare_ssl_t_push_none
+      changed_when: false
+
+    - name: Assert an unreadable certificate pushes down and says so
+      ansible.builtin.assert:
+        that:
+          - (cloudflare_ssl_t_push_none.stdout | from_json).status == 'down'
+          - "'cannot read' in (cloudflare_ssl_t_push_none.stdout | from_json).msg"
+        fail_msg: "{{ cloudflare_ssl_t_push_none.stdout }}"
+
+    - name: Point the push at a closed port
+      ansible.builtin.include_role:
+        name: danmwallace.linux.cloudflare_ssl
+      vars:
+        <<: *cloudflare_ssl_t_push_role_vars
+        cloudflare_ssl_expiry_push_url: http://127.0.0.1:1/api/push/molecule
+
+    - name: Run the expiry push with Kuma unreachable
+      ansible.builtin.command: systemctl start certbot-expiry-push.service  # noqa command-instead-of-module
+      register: cloudflare_ssl_t_push_fail
+      changed_when: false
+      failed_when: false
+
+    - name: Assert a failed push fails the run
+      ansible.builtin.assert:
+        that: cloudflare_ssl_t_push_fail.rc != 0
+
+    - name: Apply the role with the expiry push disabled
+      ansible.builtin.include_role:
+        name: danmwallace.linux.cloudflare_ssl
+      vars:
+        <<: *cloudflare_ssl_t_push_role_vars
+        cloudflare_ssl_expiry_push_url: ""
+
+    - name: Stat what the push installed
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/certbot-expiry-push.env
+        - /etc/systemd/system/certbot-expiry-push.service
+        - /etc/systemd/system/certbot-expiry-push.timer
+        - /usr/local/libexec/certbot-expiry-push
+      register: cloudflare_ssl_t_removed
+
+    - name: Check the push timer is gone
+      ansible.builtin.command: systemctl is-active certbot-expiry-push.timer  # noqa command-instead-of-module
+      register: cloudflare_ssl_t_timer_gone
+      changed_when: false
+      failed_when: false
+
+    - name: Assert disabling removes the push
+      ansible.builtin.assert:
+        that:
+          - cloudflare_ssl_t_removed.results | selectattr('stat.exists') | list | length == 0
+          - cloudflare_ssl_t_timer_gone.stdout != 'active'

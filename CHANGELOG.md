@@ -7,6 +7,14 @@ and this collection adheres to [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Added
+
+- `cloudflare_ssl`: an opt-in expiry push for hosts Uptime Kuma can't reach to check themselves (such as one behind a management fence). A non-empty `cloudflare_ssl_expiry_push_url` installs a daily `certbot-expiry-push.timer` that reads the certificate the host serves (`cloudflare_ssl_expiry_push_address`, default `127.0.0.1:443`) and pushes `up` while more than `cloudflare_ssl_expiry_push_warn_days` (25) are left, `down` at or below that or when no certificate can be read. Checking the served certificate catches a failed renewal and a failed deploy hook alike (certbot exits 0 when a deploy hook fails). Setting the URL back to empty removes the timer, units, script and settings file.
+
+### Tests
+
+- `cloudflare_ssl`: molecule serves generated 90-day and 10-day certificates with `openssl s_server` to a stand-in Kuma and checks the up, down and unreadable pushes, that a failed push fails the run, that the settings file is root-only, and that disabling removes everything. Converge enables the push, so idempotence covers it.
+
 ## [2.2.0] - 2026-12-24
 
 ### Added

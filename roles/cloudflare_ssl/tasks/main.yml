@@ -107,3 +107,6 @@
   when:
     - cloudflare_ssl_manage_renewal_timer
     - not (ansible_check_mode and (_cloudflare_ssl_pkg_debian is changed or _cloudflare_ssl_pkg_redhat is changed))
+
+- name: Ensure the expiry push matches cloudflare_ssl_expiry_push_url
+  ansible.builtin.include_tasks: expiry_push.yml

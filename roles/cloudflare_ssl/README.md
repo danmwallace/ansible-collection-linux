@@ -41,6 +41,11 @@ name (`cloudflare_ssl_*`) per the workspace convention.
 | `cloudflare_ssl_install_packages` | bool | no | `false` on image-based hosts (`ansible_facts.pkg_mgr == 'atomic_container'`), else `true` | Install the certbot packages with the `package` module. When `false`, the role only checks that `certbot` is on the `PATH` and fails naming it if not. |
 | `cloudflare_ssl_debian_packages` | list | no | `[certbot, python3-certbot-dns-cloudflare]` | Apt packages installed on Ubuntu/Debian. |
 | `cloudflare_ssl_fedora_packages` | list | no | `[certbot, python3-certbot-dns-cloudflare]` | Dnf packages installed on Fedora. |
+| `cloudflare_ssl_expiry_push_url` | str | no | `""` | Uptime Kuma Push monitor URL without the query string. Non-empty turns on the [expiry push](#expiry-push); empty removes it again. **Supply from vault** (it carries the monitor's token). |
+| `cloudflare_ssl_expiry_push_address` | str | no | `127.0.0.1:443` | `host:port` the served certificate is read from (Cockpit: `127.0.0.1:9090`). |
+| `cloudflare_ssl_expiry_push_servername` | str | no | first entry of `cloudflare_ssl_domains` | SNI name sent when reading the certificate. |
+| `cloudflare_ssl_expiry_push_warn_days` | int | no | `25` | Push `down` at or below this many days left. |
+| `cloudflare_ssl_expiry_push_on_calendar` | str | no | `daily` | `OnCalendar` for the push timer (plus up to an hour of randomized delay). |
 
 ## Dependencies
 
@@ -88,6 +93,22 @@ vault_cloudflare_ssl_api_token: "your-cloudflare-dns-edit-token"
    host where the package task would have newly installed certbot, this task
    is skipped — the unit file does not exist yet for check mode to inspect,
    so real applies still install the package first and enable the timer.
+
+## Expiry push
+
+For a host Uptime Kuma can't reach to check its certificate itself (srv01, behind the management fence: the servers VLAN, where Kuma runs, can't open connections into management). Set `cloudflare_ssl_expiry_push_url` and a daily `certbot-expiry-push.timer` reads the certificate the host actually serves at `cloudflare_ssl_expiry_push_address` and pushes to a Kuma **Push** monitor:
+
+- `up` with `<name> at <address>: N days left (expires YYYY-MM-DD)` while more than `cloudflare_ssl_expiry_push_warn_days` (25) are left;
+- `down` with the same message at or below that, and `down` with `cannot read the certificate served at ...` when nothing answers there.
+
+Reading the served certificate checks the outcome, so a failed renewal, a failed deploy hook (certbot logs it but still exits 0) and a service that never reloaded all show the same way: certbot renews at 30 days, so the monitor turns down about 5 days after a renewal should have happened. Create the monitor with a heartbeat interval of about 26 hours, so a timer that stops running also alerts. The run fails only when the push itself fails.
+
+The push URL goes into `/etc/certbot-expiry-push.env` (root, `0600`); the script is `/usr/local/libexec/certbot-expiry-push`. Setting the URL back to `""` stops the timer and removes the units, script and settings file. Needs `openssl` (installed when `cloudflare_ssl_install_packages` is true) and `curl` on the `PATH`.
+
+```yaml
+cloudflare_ssl_expiry_push_url: "{{ vault_cloudflare_ssl_expiry_push_url }}"
+cloudflare_ssl_expiry_push_address: 127.0.0.1:9090   # Cockpit
+```
 
 ## Notes
 

@@ -1,0 +1,11 @@
+# Managed by Ansible - danmwallace.linux.cloudflare_ssl
+[Unit]
+Description=Daily push of the served TLS certificate's days left to Uptime Kuma
+
+[Timer]
+OnCalendar={{ cloudflare_ssl_expiry_push_on_calendar }}
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
