@@ -147,3 +147,6 @@
           - cloudflare_ssl_t_real_pkg_mgr != 'atomic_container'
           - _cloudflare_ssl_pkg_redhat is changed
           - cloudflare_ssl_t_repkg_bin.stdout | length > 0
+
+- name: Verify the certificate expiry push
+  ansible.builtin.import_playbook: verify_expiry_push.yml

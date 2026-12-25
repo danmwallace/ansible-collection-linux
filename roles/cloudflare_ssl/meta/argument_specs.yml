@@ -64,3 +64,39 @@ argument_specs:
         default:
           - certbot
           - python3-certbot-dns-cloudflare
+      cloudflare_ssl_expiry_push_url:
+        description:
+          - Uptime Kuma Push monitor URL, without the query string. Non-empty turns on a
+            daily timer that reads the certificate this host serves and pushes up (more
+            than cloudflare_ssl_expiry_push_warn_days left) or down. For hosts Kuma
+            cannot reach to check themselves. Empty removes the timer, units, script
+            and settings file again.
+          - The URL carries the monitor's token; supply it from Ansible Vault.
+        type: str
+        required: false
+        default: ""
+      cloudflare_ssl_expiry_push_address:
+        description:
+          - host:port the expiry push reads the served certificate from (Cockpit is 127.0.0.1:9090).
+        type: str
+        required: false
+        default: 127.0.0.1:443
+      cloudflare_ssl_expiry_push_servername:
+        description:
+          - SNI name sent when reading the certificate. Defaults to the first entry of cloudflare_ssl_domains.
+        type: str
+        required: false
+        default: "{{ cloudflare_ssl_domains[0] }}"
+      cloudflare_ssl_expiry_push_warn_days:
+        description:
+          - The push is down at or below this many days left. certbot renews at 30, so 25
+            reports a failed renewal or deploy hook about 5 days later.
+        type: int
+        required: false
+        default: 25
+      cloudflare_ssl_expiry_push_on_calendar:
+        description:
+          - systemd OnCalendar expression for the expiry push timer (a randomized delay of up to an hour is added).
+        type: str
+        required: false
+        default: daily

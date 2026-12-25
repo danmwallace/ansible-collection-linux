@@ -11,3 +11,8 @@
         cloudflare_ssl_api_token: molecule-fake-token  # molecule-test-only: fake value, not a real credential
         cloudflare_ssl_domains:
           - ssl.test.local
+        # Enabled here so the idempotence step covers the push's files and units.
+        # Nothing listens on either address during converge, and the daily timer
+        # does not fire in the test.
+        cloudflare_ssl_expiry_push_url: http://127.0.0.1:8999/api/push/molecule
+        cloudflare_ssl_expiry_push_address: 127.0.0.1:8443

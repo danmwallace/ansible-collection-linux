@@ -1,0 +1,10 @@
+# Managed by Ansible - danmwallace.linux.cloudflare_ssl
+[Unit]
+Description=Push the served TLS certificate's days left to Uptime Kuma
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/certbot-expiry-push.env
+ExecStart=/usr/local/libexec/certbot-expiry-push

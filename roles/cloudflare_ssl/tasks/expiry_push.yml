@@ -1,0 +1,122 @@
+---
+# Opt-in expiry push for hosts Uptime Kuma can't reach (for example behind a
+# management fence): see "Expiry push" in the README.
+
+- name: Ensure openssl is installed for the expiry push
+  ansible.builtin.package:
+    name: openssl
+    state: present
+  become: true
+  when:
+    - _cloudflare_ssl_expiry_push_enabled
+    - cloudflare_ssl_install_packages | bool
+
+- name: Check the expiry push's binaries are on the PATH
+  ansible.builtin.command:
+    argv: [sh, -c, 'command -v "$1"', sh, "{{ item }}"]
+  loop: [openssl, curl]
+  register: _cloudflare_ssl_push_bins
+  changed_when: false
+  failed_when: false
+  check_mode: false  # read-only
+  become: true
+  when: _cloudflare_ssl_expiry_push_enabled
+
+- name: Assert the expiry push's binaries are present
+  ansible.builtin.assert:
+    that: _cloudflare_ssl_push_missing | length == 0
+    fail_msg: >-
+      The expiry push needs {{ _cloudflare_ssl_push_missing | join(' and ') }} on the
+      PATH of {{ inventory_hostname }}.
+    quiet: true
+  vars:
+    _cloudflare_ssl_push_missing: >-
+      {{ _cloudflare_ssl_push_bins.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list }}
+  # In check mode on a fresh host openssl was only "installed", not installed.
+  when:
+    - _cloudflare_ssl_expiry_push_enabled
+    - not ansible_check_mode
+
+- name: Ensure the expiry push script is present
+  ansible.builtin.copy:
+    src: certbot-expiry-push
+    dest: /usr/local/libexec/certbot-expiry-push
+    owner: root
+    group: root
+    mode: "0750"
+  become: true
+  when: _cloudflare_ssl_expiry_push_enabled
+
+- name: Ensure the expiry push settings are present
+  ansible.builtin.template:
+    src: certbot-expiry-push.env.j2
+    dest: /etc/certbot-expiry-push.env
+    owner: root
+    group: root
+    mode: "0600"
+  become: true
+  no_log: true  # the push URL carries the monitor's token
+  when: _cloudflare_ssl_expiry_push_enabled
+
+- name: Ensure the expiry push units are present
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - certbot-expiry-push.service
+    - certbot-expiry-push.timer
+  register: _cloudflare_ssl_push_units
+  become: true
+  when: _cloudflare_ssl_expiry_push_enabled
+
+- name: Ensure the expiry push timer is enabled and started
+  ansible.builtin.systemd_service:
+    name: certbot-expiry-push.timer
+    enabled: true
+    state: started
+    daemon_reload: "{{ _cloudflare_ssl_push_units is changed }}"
+  become: true
+  when:
+    - _cloudflare_ssl_expiry_push_enabled
+    - not (ansible_check_mode and _cloudflare_ssl_push_units is changed)
+
+# Disabled: take everything above away again, so switching it off is clean.
+- name: Check whether the expiry push timer is installed
+  ansible.builtin.stat:
+    path: /etc/systemd/system/certbot-expiry-push.timer
+  register: _cloudflare_ssl_push_timer_file
+  when: not _cloudflare_ssl_expiry_push_enabled
+
+- name: Ensure the expiry push timer is stopped and disabled
+  ansible.builtin.systemd_service:
+    name: certbot-expiry-push.timer
+    enabled: false
+    state: stopped
+  become: true
+  when:
+    - not _cloudflare_ssl_expiry_push_enabled
+    - _cloudflare_ssl_push_timer_file.stat.exists
+
+- name: Ensure the expiry push files are absent
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/certbot-expiry-push.timer
+    - /etc/systemd/system/certbot-expiry-push.service
+    - /etc/certbot-expiry-push.env
+    - /usr/local/libexec/certbot-expiry-push
+  register: _cloudflare_ssl_push_removed
+  become: true
+  when: not _cloudflare_ssl_expiry_push_enabled
+
+- name: Reload systemd after removing the expiry push units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  become: true
+  when:
+    - not _cloudflare_ssl_expiry_push_enabled
+    - _cloudflare_ssl_push_removed is changed

@@ -1,0 +1,33 @@
+#!/bin/bash
+# Managed by Ansible - danmwallace.linux.cloudflare_ssl
+# Read the TLS certificate this host serves and push its days left to an Uptime
+# Kuma Push monitor: up above WARN_DAYS, down at or below it, down when the
+# certificate can't be read. Reading the served certificate checks the outcome,
+# so a failed renewal, a failed deploy hook and a service that never reloaded all
+# show the same way. For hosts Kuma can't reach to check themselves.
+# Settings come from /etc/certbot-expiry-push.env (PUSH_URL holds a token).
+set -uo pipefail
+
+: "${PUSH_URL:?PUSH_URL is not set}" "${ADDRESS:?ADDRESS is not set}"
+: "${SERVERNAME:?SERVERNAME is not set}" "${WARN_DAYS:?WARN_DAYS is not set}"
+
+pem=$(timeout 15 openssl s_client -connect "$ADDRESS" -servername "$SERVERNAME" \
+    </dev/null 2>/dev/null | openssl x509 2>/dev/null)
+
+if [ -z "$pem" ]; then
+    status=down
+    msg="cannot read the certificate served at $ADDRESS ($SERVERNAME)"
+else
+    end=$(openssl x509 -noout -enddate <<<"$pem" | cut -d= -f2)
+    days=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+    if [ "$days" -gt "$WARN_DAYS" ]; then status=up; else status=down; fi
+    msg="$SERVERNAME at $ADDRESS: $days days left (expires $(date -u -d "$end" +%F))"
+fi
+
+echo "$status: $msg"
+# -G with --data-urlencode builds ?status=...&msg=...&ping= with the message encoded.
+if ! curl -fsS --max-time 20 -o /dev/null -G "$PUSH_URL" \
+    --data-urlencode "status=$status" --data-urlencode "msg=$msg" --data-urlencode "ping="; then
+    echo "push to Uptime Kuma failed" >&2
+    exit 1
+fi

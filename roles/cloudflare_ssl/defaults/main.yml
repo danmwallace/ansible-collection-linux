@@ -25,3 +25,17 @@ cloudflare_ssl_domains:
 
 # Enable and start the packaged certbot renewal timer. Without it nothing renews.
 cloudflare_ssl_manage_renewal_timer: true
+
+# Expiry push, for hosts Uptime Kuma can't reach to check themselves (srv01
+# behind the management fence): a daily timer reads the certificate the host
+# serves and pushes up (more than warn_days left) or down to a Kuma Push monitor.
+# Off while the URL is empty; setting it back to empty removes the timer again.
+# The URL is the monitor's push URL without the query string. Supply from vault.
+cloudflare_ssl_expiry_push_url: ""
+# host:port the certificate is read from (Cockpit is 127.0.0.1:9090).
+cloudflare_ssl_expiry_push_address: 127.0.0.1:443
+cloudflare_ssl_expiry_push_servername: "{{ cloudflare_ssl_domains[0] }}"
+# certbot renews at 30 days left, so 25 means a failed renewal or deploy hook
+# turns the monitor down about 5 days after it should have renewed.
+cloudflare_ssl_expiry_push_warn_days: 25
+cloudflare_ssl_expiry_push_on_calendar: daily

@@ -8,3 +8,4 @@ _cloudflare_ssl_renewal_timer: >-
 _cloudflare_ssl_required_binaries:
   - bin: certbot
     package: certbot
+_cloudflare_ssl_expiry_push_enabled: "{{ cloudflare_ssl_expiry_push_url | length > 0 }}"
