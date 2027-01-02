@@ -7,6 +7,10 @@ and this collection adheres to [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Added
+
+- `mikrotik_backup`: `mikrotik_backup_drift_ignore` (default `[]`) lists extended regexes; export lines matching one are left out of the drift comparison. RouterOS 7.25.3 prints the default `/system gps set set-system-time=no` on some nights only, which gave home-01 a false drift alert and a recovery on 2027-01-01 and 01-02; `'^/system gps '` silences it. The default scenario checks that a change in an ignored line alone pushes up, and that a real change next to an ignored one is still reported without it.
+
 ## [2.3.0] - 2026-12-25
 
 ### Added

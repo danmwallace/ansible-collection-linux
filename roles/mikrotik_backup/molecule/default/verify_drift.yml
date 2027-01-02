@@ -2,7 +2,8 @@
 # mikrotik_backup_drift_check: each pulled .rsc is compared with the previous
 # day's local copy and the result goes to its own Kuma push. Imported at the
 # end of verify.yml. Cases: no previous export, unchanged (header and section
-# order differ), changed (firewall order and a removed line), and a failed pull.
+# order differ), changed (firewall order and a removed line), an ignored line
+# (mikrotik_backup_drift_ignore), and a failed pull.
 - name: Verify the config drift check
   hosts: molecule
   gather_facts: true
@@ -42,6 +43,22 @@
           \n:log info \"backup-usb: ok\"\
           \n"
       /interface bridge add name=bridge1 vlan-filtering=yes
+    # Yesterday's export also printed a default value RouterOS only sometimes
+    # includes (seen on home-01 with 7.25.3). Drift unless the line is ignored.
+    gw_yesterday_gps: |
+      # 2026-12-23 00:30:00 by RouterOS 7.25.3
+      # software id = AAAA-BBBB
+      #
+      # model = RB5009UG+S+
+      # serial number = TODAY0001
+      /interface bridge add name=bridge1 vlan-filtering=yes
+      /ip firewall filter add action=accept chain=input comment="allow mgmt" src-address=10.10.99.0/24
+      /ip firewall filter add action=drop chain=input comment="drop the rest"
+      /system gps set set-system-time=no
+      /system script add name=backup-usb source=":local disk \"disk1\"\
+          \n:log info \"backup-usb: ok\"\
+          \n"
+      /system identity set name=home-01
     # The night before, the firewall rules were the other way round and telnet
     # was set explicitly: 3 changed lines in two menus.
     gw_yesterday_changed: |
@@ -140,7 +157,7 @@
     - name: Apply the role with the drift check on
       ansible.builtin.include_role:
         name: danmwallace.linux.mikrotik_backup
-      vars:
+      vars: &mikrotik_backup_t_drift_role_vars
         mikrotik_backup_devices:
           - name: gw
             host: 127.0.0.1
@@ -299,6 +316,78 @@
         _drift: "{{ _calls | selectattr('url', 'eq', drift_url) | list }}"
         _fresh: "{{ _calls | rejectattr('url', 'eq', drift_url) | list }}"
         _diff: "{{ (mikrotik_backup_t_diff.content | b64decode).splitlines() }}"
+
+    # --- ignored line: only a line matching mikrotik_backup_drift_ignore differs ---
+    - name: Apply the role again, ignoring /system gps lines
+      ansible.builtin.include_role:
+        name: danmwallace.linux.mikrotik_backup
+      vars:
+        <<: *mikrotik_backup_t_drift_role_vars
+        mikrotik_backup_drift_ignore:
+          - '^/system gps '
+
+    - name: Plant yesterday's export for gw with the extra gps line
+      ansible.builtin.copy:
+        dest: "{{ backup_dir }}/gw/home-01-{{ mikrotik_backup_t_y }}.rsc"
+        content: "{{ gw_yesterday_gps }}"
+        mode: "0600"
+
+    - name: Run the pull with only an ignored line changed
+      ansible.builtin.shell:
+        cmd: rm -f /tmp/kuma-pushes && {{ run_with_env }}
+        executable: /bin/bash
+      environment:
+        TZ: Etc/GMT+12
+      register: mikrotik_backup_t_ignored
+      changed_when: true
+
+    - name: Read the pushes of the ignored-line run
+      ansible.builtin.command: cat /tmp/kuma-pushes
+      register: mikrotik_backup_t_ignored_pushes
+      changed_when: false
+
+    - name: Assert an ignored line is not drift
+      ansible.builtin.assert:
+        that:
+          - _drift | length == 1
+          - _drift[0].status == 'up'
+          - _drift[0].msg == 'no config change'
+          - "'mikrotik-backup: gw: drift: no configuration change since ' ~ mikrotik_backup_t_y in mikrotik_backup_t_ignored.stdout_lines"
+        fail_msg: "{{ mikrotik_backup_t_ignored_pushes.stdout_lines }} / {{ mikrotik_backup_t_ignored.stdout_lines }}"
+      vars:
+        _drift: "{{ mikrotik_backup_t_ignored_pushes.stdout_lines | map('from_json') | selectattr('url', 'eq', drift_url) | list }}"
+
+    # Ignoring one menu still catches a change elsewhere.
+    - name: Plant yesterday's changed export for gw plus the gps line
+      ansible.builtin.copy:
+        dest: "{{ backup_dir }}/gw/home-01-{{ mikrotik_backup_t_y }}.rsc"
+        content: "{{ gw_yesterday_changed ~ '/system gps set set-system-time=no\n' }}"
+        mode: "0600"
+
+    - name: Run the pull with an ignored line and a real change
+      ansible.builtin.shell:
+        cmd: rm -f /tmp/kuma-pushes && {{ run_with_env }}
+        executable: /bin/bash
+      environment:
+        TZ: Etc/GMT+12
+      register: mikrotik_backup_t_ignored_changed
+      changed_when: true
+
+    - name: Read the pushes of the ignored-plus-changed run
+      ansible.builtin.command: cat /tmp/kuma-pushes
+      register: mikrotik_backup_t_ignored_changed_pushes
+      changed_when: false
+
+    - name: Assert the real change is still reported, without the ignored line
+      ansible.builtin.assert:
+        that:
+          - _drift | length == 1
+          - _drift[0].status == 'down'
+          - "_drift[0].msg == 'config changed: gw: 3 line(s) in /ip firewall filter, /ip service'"
+          - "mikrotik_backup_t_ignored_changed.stdout_lines | select('search', 'drift: .*/system gps') | list | length == 0"
+        fail_msg: "{{ mikrotik_backup_t_ignored_changed_pushes.stdout_lines }} / {{ mikrotik_backup_t_ignored_changed.stdout_lines }}"
+      vars:
+        _drift: "{{ mikrotik_backup_t_ignored_changed_pushes.stdout_lines | map('from_json') | selectattr('url', 'eq', drift_url) | list }}"
 
     # --- a failed pull: the drift push still goes out, freshness does not ---
     - name: Remove sw's export from the device
