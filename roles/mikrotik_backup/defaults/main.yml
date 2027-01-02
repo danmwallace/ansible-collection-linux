@@ -50,3 +50,9 @@ mikrotik_backup_kuma_push_url: ""
 mikrotik_backup_drift_check: false
 # A separate push monitor from mikrotik_backup_kuma_push_url; empty skips the push
 mikrotik_backup_drift_kuma_push_url: ""
+# Extended regexes (awk syntax). An export line that matches any of them is
+# left out of the comparison, for lines RouterOS prints only on some nights,
+# e.g. '^/system gps ' (7.25.3 sometimes exports the default
+# set-system-time=no). Each pattern is matched against one line as RouterOS
+# wrote it, so a long entry split with a trailing backslash is matched line by line.
+mikrotik_backup_drift_ignore: []

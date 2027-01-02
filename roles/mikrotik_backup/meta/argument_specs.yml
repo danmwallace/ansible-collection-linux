@@ -131,3 +131,12 @@ argument_specs:
         type: str
         default: ""
         no_log: true
+      mikrotik_backup_drift_ignore:
+        description:
+          - Extended regular expressions (awk syntax). Export lines matching any of them are left out
+            of the drift comparison, for lines RouterOS prints only on some nights, such as
+            '^/system gps '. Each is matched against a single line as RouterOS wrote it, without the
+            menu path the check adds. Empty compares every line.
+        type: list
+        elements: str
+        default: []

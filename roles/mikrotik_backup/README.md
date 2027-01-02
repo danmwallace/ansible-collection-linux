@@ -55,6 +55,7 @@ service exit non-zero.
 | `mikrotik_backup_randomized_delay` | str | no | `5m` | systemd `RandomizedDelaySec` for the timer. |
 | `mikrotik_backup_kuma_push_url` | str | no | `""` | Uptime Kuma push URL, without a query string. Pinged only after every device succeeded. Empty disables it. **Supply from vault.** |
 | `mikrotik_backup_drift_check` | bool | no | `false` | After the pull, compare each pulled device's `.rsc` with the previous day's and report drift. See [Config drift check](#config-drift-check). |
+| `mikrotik_backup_drift_ignore` | list | no | `[]` | Extended regexes (awk syntax). Export lines matching one are left out of the drift comparison. See [Config drift check](#config-drift-check). |
 | `mikrotik_backup_drift_kuma_push_url` | str | no | `""` | Uptime Kuma push URL, without a query string, for the drift check. A **separate** monitor from `mikrotik_backup_kuma_push_url`. Pushed on every run while the check is on. Empty skips the push (the journal and diff files still get the result). **Supply from vault.** |
 
 ## Dependencies
@@ -178,6 +179,15 @@ What counts as a change. Both exports are normalised first:
   inside a menu, because firewall rule order matters.
 - Terse (`/export terse`) and default exports both work: continuation lines
   and bare `add` / `set` lines belong to the menu above them.
+- Lines matching a pattern in `mikrotik_backup_drift_ignore` are dropped.
+  RouterOS 7.25.3 on home-01 prints the default
+  `/system gps set set-system-time=no` on some nights only (2 of 11 from
+  2026-12-23 to 2027-01-02), which without an ignore gives a false down alert
+  and a recovery each time; `'^/system gps '` silences it. Patterns are
+  extended regexes matched against one export line as RouterOS wrote it
+  (without the menu tag), so an entry continued over several lines is
+  matched line by line. Keep them narrow: an ignored line is never reported,
+  even when its value really changes.
 
 The result:
 
